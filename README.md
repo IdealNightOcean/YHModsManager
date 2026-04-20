@@ -2,7 +2,9 @@
 
 **不绑定特定游戏 · 插件驱动**
 
-[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#许可证)[![Python](https://img.shields.io/badge/Python-3.12+-green.svg)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#许可证) [![Python](https://img.shields.io/badge/Python-3.12+-green.svg)](https://www.python.org/)
+
+[![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/IdealNightOcean/YHModsManager/total?logo=github&label=Downloads&color=limeGreen%20&link=https%3A%2F%2Fgithub.com%2FIdealNightOcean%2FYHModsManager%2Freleases%2Flatest)](https://github.com/IdealNightOcean/YHModsManager/releases/latest)
 
 [English Documentation](README_EN.md)
 
