@@ -485,20 +485,20 @@ class GameSettingsDialog(QDialog):
     def _validate_default_save_dir_path(self):
         path = self.default_save_dir_path_edit.text().strip()
         if not path:
-            self.default_save_dir_path_edit.setText("— " + tr("optional"))
-            self.default_save_dir_path_edit.setProperty("statusType", StatusType.DISABLED.value)
-            refresh_widget_style(self.default_save_dir_path_edit)
+            self.default_save_dir_path_status.setText("— " + tr("optional"))
+            self.default_save_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
+            refresh_widget_style(self.default_save_dir_path_status)
             return True
 
         if os.path.isdir(path):
-            self.default_save_dir_path_edit.setText("✓ " + tr("valid"))
-            self.default_save_dir_path_edit.setProperty("statusType", StatusType.SUCCESS.value)
-            refresh_widget_style(self.default_save_dir_path_edit)
+            # self.default_save_dir_path_status.setText("✓ " + tr("valid"))
+            self.default_save_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
+            refresh_widget_style(self.default_save_dir_path_status)
             return True
         else:
-            self.default_save_dir_path_edit.setText("✗ " + tr("invalid"))
-            self.default_save_dir_path_edit.setProperty("statusType", StatusType.ERROR.value)
-            refresh_widget_style(self.default_save_dir_path_edit)
+            self.default_save_dir_path_status.setText("✗ " + tr("invalid"))
+            self.default_save_dir_path_status.setProperty("statusType", StatusType.ERROR.value)
+            refresh_widget_style(self.default_save_dir_path_status)
             return False
 
     def _validate_game_dir_path(self):

@@ -1,10 +1,17 @@
 {
-  "latest_version": "1.1.0",
-  "release_date": "2026-04-05",
+  "latest_version": "1.1.1",
+  "release_date": "2026-05-02",
   "release_notes": "多语言支持",
   "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases",
   "changelog": [
-        {
+    {
+      "version": "1.1.1",
+      "date": "2026-05-02",
+      "changes": [
+        "修复默认存档路径无法保存的问题"
+      ]
+    },
+    {
       "version": "1.1.0",
       "date": "2026-04-05",
       "changes": [
@@ -26,9 +33,9 @@
   ],
   "platforms": {
     "windows": {
-      "download_url": "https://github.com/IdealNightOcean/YHModsManager/releases/download/v1.1.0/YHModsManager_v1.1.0_Windows.zip",
+      "download_url": "https://github.com/IdealNightOcean/YHModsManager/releases/download/v1.1.1/YHModsManager_v1.1.1_Windows.zip",
       "file_size": 40908286,
-      "file_name": "YHModsManager_v1.1.0_Windows.zip",
+      "file_name": "YHModsManager_v1.1.1_Windows.zip",
       "checksum": ""
     },
     "linux": {

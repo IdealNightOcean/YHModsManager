@@ -406,6 +406,7 @@ class MainWindow(
             workshop_dir_path=self.config_manager.get_workshop_dir_path(),
             game_config_dir_path=self.config_manager.get_config_dir_path(),
             local_mod_dir_path=self.config_manager.get_local_mod_dir_path(),
+            default_save_dir_path=self.config_manager.get_default_save_dir_path(),
             custom_paths=self.config_manager.get_custom_paths()
         )
         dialog = GameSettingsDialog(current_paths, self, game_adapter=self.game_adapter,
@@ -417,6 +418,7 @@ class MainWindow(
                 self.config_manager.set_workshop_dir_path(new_paths.workshop_dir_path)
                 self.config_manager.set_game_config_dir_path(new_paths.game_config_dir_path)
                 self.config_manager.set_local_mod_dir_path(new_paths.local_mod_dir_path)
+                self.config_manager.set_default_save_dir_path(new_paths.default_save_dir_path)
                 self.config_manager.set_custom_paths(new_paths.custom_paths)
                 self._update_window_title()
                 self._update_game_info_label()
