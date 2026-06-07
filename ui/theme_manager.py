@@ -230,13 +230,6 @@ class ThemeManager(QObject):
         ]
         return {key: self.get_color(key) for key in tag_keys}
 
-    def get_color_options(self) -> Dict[str, str]:
-        color_keys = [
-            "color_red", "color_green", "color_blue", "color_yellow",
-            "color_purple", "color_orange", "color_pink", "color_cyan"
-        ]
-        return {key: self.get_color(key) for key in color_keys}
-
     @property
     def current_theme_name(self) -> str:
         return self._current_theme.name if self._current_theme else "Default"
@@ -318,7 +311,3 @@ def get_dependency_colors() -> List[str]:
 
 def get_tag_colors() -> Dict[str, str]:
     return get_theme_manager().get_tag_colors()
-
-
-def get_color_options() -> Dict[str, str]:
-    return get_theme_manager().get_color_options()

@@ -28,16 +28,27 @@ class ColorOption:
     custom_name: str = ""
 
 
+# 默认颜色调色板 - 这些是通用颜色，不随主题变化
+_DEFAULT_COLOR_PALETTE = {
+    "color_red": "#FF6B6B",
+    "color_green": "#4ECDC4",
+    "color_blue": "#4A90D9",
+    "color_yellow": "#F1C40F",
+    "color_purple": "#9B59B6",
+    "color_orange": "#E67E22",
+    "color_pink": "#E91E63",
+    "color_cyan": "#00BCD4"
+}
+
+
 def _get_default_tags_from_theme() -> List[TagConfig]:
     from ui.theme_manager import get_tag_colors
     tag_colors = get_tag_colors()
     return [TagConfig(name, color) for name, color in tag_colors.items()]
 
 
-def _get_default_colors_from_theme() -> List[ColorOption]:
-    from ui.theme_manager import get_color_options
-    color_options = get_color_options()
-    return [ColorOption(name, color) for name, color in color_options.items()]
+def _get_default_colors() -> List[ColorOption]:
+    return [ColorOption(name, color) for name, color in _DEFAULT_COLOR_PALETTE.items()]
 
 
 class UserConfigManager:
@@ -51,7 +62,7 @@ class UserConfigManager:
 
     @property
     def DEFAULT_COLORS(self) -> List[ColorOption]:
-        return _get_default_colors_from_theme()
+        return _get_default_colors()
 
     def __init__(self, config_dir: str = "config"):
         self.config_dir = config_dir

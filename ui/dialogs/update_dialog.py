@@ -384,7 +384,7 @@ class UpdateNotificationDialog(QDialog):
 
         header_layout = QHBoxLayout()
         icon_label = QLabel()
-        icon = get_icon('cloud', get_color('primary'), 32)
+        icon = get_icon('cloud', get_color('accent'), 32)
         icon_label.setPixmap(icon.pixmap(32, 32))
         header_layout.addWidget(icon_label)
 
