@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
 
 from services.update_service import get_update_service
 from ui.i18n import tr
-from ui.styles import refresh_widget_style
+from ui.styles import refresh_widget_style, get_ui_constant
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,8 @@ class AboutDialog(QDialog):
 
     def _setup_ui(self):
         self.setWindowTitle(tr("about"))
-        self.setMinimumSize(450, 400)
+        self.setMinimumSize(get_ui_constant('about_dialog', 'min_width', 450),
+                            get_ui_constant('about_dialog', 'min_height', 400))
         self.setModal(True)
 
         layout = QVBoxLayout(self)

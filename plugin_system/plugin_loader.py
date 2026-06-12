@@ -75,24 +75,50 @@ class PluginLoader:
         self._on_plugin_loaded: Optional[Callable[[str], None]] = None
         self._on_plugin_unloaded: Optional[Callable[[str], None]] = None
         self._temp_dirs: List[str] = []
+        self._disabled_feature_plugins_cache: Optional[List[str]] = None
+        self._config_manager = None
 
-    def initialize(self, plugins_dir: str = None):
+    def initialize(self, plugins_dir: str = None, config_manager=None):
         """初始化插件加载器
-        
+
         Args:
             plugins_dir: 插件目录，默认为程序所在目录下的plugins文件夹
+            config_manager: ConfigManager实例，用于查询配置，避免重复创建
         """
+        if config_manager is not None:
+            self._config_manager = config_manager
+
         if plugins_dir is None:
             plugins_dir = os.path.join(get_app_data_dir(), "plugins")
         self._plugins_dir = plugins_dir
 
-        self._game_plugins_dir = os.path.join(plugins_dir, "game")
-        self._feature_plugins_dir = os.path.join(plugins_dir, "feature")
+        # 从app_info.json读取插件子目录名，保留硬编码值作为fallback
+        plugin_dir_names = self._load_plugin_dir_names()
+        self._game_plugins_dir = os.path.join(plugins_dir, plugin_dir_names["game"])
+        self._feature_plugins_dir = os.path.join(plugins_dir, plugin_dir_names["feature"])
 
         os.makedirs(self._game_plugins_dir, exist_ok=True)
         os.makedirs(self._feature_plugins_dir, exist_ok=True)
 
         self.load_all_plugins()
+
+    @staticmethod
+    def _load_plugin_dir_names() -> dict:
+        """从app_info.json加载插件子目录名，失败时使用默认值"""
+        defaults = {"game": "game", "feature": "feature"}
+        try:
+            app_info_path = get_resource_path("config/app_info.json")
+            if os.path.exists(app_info_path):
+                with open(app_info_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                plugin_dirs = data.get("plugin_dirs", {})
+                return {
+                    "game": plugin_dirs.get("game", defaults["game"]),
+                    "feature": plugin_dirs.get("feature", defaults["feature"]),
+                }
+        except Exception as e:
+            logger.debug(f"Failed to load plugin dir names from app_info.json: {e}")
+        return defaults
 
     def load_all_plugins(self) -> List[str]:
         """加载所有插件包（仅从plugins目录加载.vpkg文件）"""
@@ -507,16 +533,30 @@ class PluginLoader:
 
         return results
 
-    @staticmethod
-    def _get_disabled_feature_plugins() -> List[str]:
-        """获取被禁用的功能插件列表"""
-        from core.config_manager import ConfigManager
+    def _get_disabled_feature_plugins(self) -> List[str]:
+        """获取被禁用的功能插件列表（带缓存）
+
+        优先使用注入的ConfigManager实例，避免每次创建新实例。
+        仅在无注入实例时才创建临时ConfigManager作为fallback。
+        """
+        if self._disabled_feature_plugins_cache is not None:
+            return self._disabled_feature_plugins_cache
         try:
-            temp_config = ConfigManager()
-            return temp_config.get_disabled_feature_plugins()
+            if self._config_manager is not None:
+                result = self._config_manager.get_disabled_feature_plugins()
+            else:
+                from core.config_manager import ConfigManager
+                temp_config = ConfigManager()
+                result = temp_config.get_disabled_feature_plugins()
+            self._disabled_feature_plugins_cache = result
+            return result
         except Exception as e:
             logger.warning(f"Failed to get disabled feature plugins: {e}")
             return []
+
+    def invalidate_feature_plugin_cache(self):
+        """清除功能插件缓存，在设置变更后调用"""
+        self._disabled_feature_plugins_cache = None
 
     def is_feature_plugin_enabled(self, plugin_id: str) -> bool:
         """检查功能插件是否启用"""

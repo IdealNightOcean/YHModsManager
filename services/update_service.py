@@ -3,6 +3,7 @@
 负责从静态托管检测更新、下载更新、安全安装更新
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ class UpdateInfo:
     download_url: str
     file_size: int
     file_name: str
+    sha256: str = ""
 
 
 @dataclass
@@ -35,12 +37,16 @@ class ChangelogEntry:
 
 
 class UpdateService:
-    CHECK_CACHE_DURATION = 600
 
     def __init__(self):
         self._app_info_data = None
         self._check_cache: Optional[Tuple[float, bool, Optional[UpdateInfo]]] = None
         self._remote_data_cache: Optional[Tuple[float, dict]] = None
+
+    @property
+    def CHECK_CACHE_DURATION(self) -> int:
+        from ui.styles import get_ui_constant
+        return get_ui_constant('debounce', 'update_check_cache_duration', 600)
 
     def _load_app_info(self) -> dict:
         if self._app_info_data:
@@ -181,7 +187,8 @@ class UpdateService:
                         release_notes=data.get("release_notes", ""),
                         download_url=download_url,
                         file_size=platform_info.get("file_size", 0),
-                        file_name=platform_info.get("file_name", "")
+                        file_name=platform_info.get("file_name", ""),
+                        sha256=platform_info.get("sha256", "")
                     )
                     self._check_cache = (time.time(), True, update_info)
                     return True, update_info
@@ -269,9 +276,37 @@ class UpdateService:
                 shutil.rmtree(update_temp_dir)
             return None
 
-    def install_update(self, download_path: str) -> Tuple[bool, str]:
+    @staticmethod
+    def verify_file_integrity(file_path: str, expected_sha256: str) -> bool:
+        """Verify file integrity using SHA256 hash"""
+        if not expected_sha256:
+            logger.warning("No SHA256 hash provided, skipping integrity check")
+            return True
+
+        if not os.path.exists(file_path):
+            return False
+
+        try:
+            sha256_hash = hashlib.sha256()
+            with open(file_path, "rb") as f:
+                for chunk in iter(lambda: f.read(8192), b""):
+                    sha256_hash.update(chunk)
+            actual_hash = sha256_hash.hexdigest()
+            if actual_hash.lower() != expected_sha256.lower():
+                logger.error(f"SHA256 mismatch: expected {expected_sha256}, got {actual_hash}")
+                return False
+            logger.info("Update package integrity verified (SHA256)")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to verify file integrity: {e}")
+            return False
+
+    def install_update(self, download_path: str, expected_sha256: str = "") -> Tuple[bool, str]:
         if not os.path.exists(download_path):
             return False, "Download file not found"
+
+        if expected_sha256 and not self.verify_file_integrity(download_path, expected_sha256):
+            return False, "Integrity check failed: SHA256 mismatch"
 
         app_dir = get_app_data_dir()
         extract_dir = os.path.join(app_dir, ".update_extract")
@@ -361,14 +396,14 @@ class UpdateService:
 
         bat_content = f'''@echo off
 chcp 65001 >nul 2>&1
-title 更新中
+title Updating
 
 echo ========================================
-echo           程序更新中...
+echo           Updating...
 echo ========================================
 echo.
 
-echo [1/2] 替换程序文件...
+echo [1/2] Replacing executable...
 if exist "{current_exe}.bak" del /f /q "{current_exe}.bak" 2>nul
 if exist "{current_exe}" move /y "{current_exe}" "{current_exe}.bak" >nul 2>&1
 copy /y "{new_exe}" "{current_exe}" >nul 2>&1
@@ -381,7 +416,7 @@ echo completed > "{marker_file}"
 
 echo.
 echo ========================================
-echo           更新完成！
+echo           Update complete!
 echo ========================================
 
 (goto) 2>nul & del /f /q "%~f0"

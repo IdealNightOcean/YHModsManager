@@ -30,12 +30,19 @@ class DependencyResolver:
         """根据原始ID获取所有已启用的mod ID"""
         return self.id_comparer.get_all_mod_ids_by_original_id(original_id, enabled_set)
 
-    def _build_topological_graph(self, enabled_mods: List[str]) -> Tuple[bool, List[str]]:
+    def _build_topological_graph(self, enabled_mods: List[str]) -> Tuple[bool, List[str], Dict[str, List[str]]]:
+        """构建拓扑图
+
+        Returns:
+            Tuple[has_cycle, cycle_path, missing_deps_map]
+            missing_deps_map: {mod_id: [missing_dep_original_ids]}
+        """
         self.graph.clear()
         self.reverse_graph.clear()
         self.in_degree.clear()
 
         enabled_set = set(enabled_mods)
+        missing_deps: Dict[str, List[str]] = {}
 
         for mod_id in enabled_mods:
             self.graph[mod_id] = set()
@@ -55,8 +62,7 @@ class DependencyResolver:
                             self.reverse_graph[mod_id].add(dep_id)
                             self.in_degree[mod_id] += 1
                 elif not self.id_comparer.has_original_id(dep_original_id):
-                    mod.add_issue(ModIssueStatus.MISSING_DEPENDENCIES)
-                    mod.add_issue_detail(ModIssueStatus.MISSING_DEPENDENCIES, dep_original_id)
+                    missing_deps.setdefault(mod_id, []).append(dep_original_id)
 
             for before_original_id in mod.load_before:
                 matched_mod_ids = self._get_enabled_mod_ids_by_original_id(before_original_id, enabled_set)
@@ -75,7 +81,7 @@ class DependencyResolver:
                         self.in_degree[mod_id] += 1
 
         has_cycle, cycle = self._detect_cycle(enabled_mods)
-        return has_cycle, cycle
+        return has_cycle, cycle, missing_deps
 
     def _detect_cycle(self, nodes: List[str]) -> Tuple[bool, List[str]]:
         WHITE, GRAY, BLACK = 0, 1, 2
@@ -119,8 +125,14 @@ class DependencyResolver:
             return 1
         return 2
 
-    def topological_sort(self, enabled_mods: List[str]) -> List[str]:
-        has_cycle, cycle = self._build_topological_graph(enabled_mods)
+    def topological_sort(self, enabled_mods: List[str]) -> Tuple[List[str], Dict[str, List[str]]]:
+        """拓扑排序
+
+        Returns:
+            Tuple[sorted_mod_ids, missing_deps_map]
+            missing_deps_map: {mod_id: [missing_dep_original_ids]}
+        """
+        has_cycle, cycle, missing_deps = self._build_topological_graph(enabled_mods)
 
         if has_cycle:
             raise ValueError(tr("msg_circular_dependency") + f": {' -> '.join(cycle)}")
@@ -152,7 +164,7 @@ class DependencyResolver:
         if len(result) != len(enabled_mods):
             raise RuntimeError("环")
 
-        return result
+        return result, missing_deps
 
     def get_missing_dependencies(self, mod_id: str, enabled_mods: List[str]) -> List[str]:
         """获取缺失的依赖列表

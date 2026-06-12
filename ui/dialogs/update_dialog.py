@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 
 from services.update_service import get_update_service, UpdateInfo
 from ui.i18n import tr
-from ui.styles import refresh_widget_style
+from ui.styles import refresh_widget_style, get_ui_constant
 from ui.theme_manager import get_color
 from utils.icons import get_icon
 
@@ -33,7 +33,8 @@ class ChangelogDialog(QDialog):
 
     def _setup_ui(self):
         self.setWindowTitle(tr("about_changelog"))
-        self.setMinimumSize(500, 450)
+        self.setMinimumSize(get_ui_constant('update_dialog', 'main_min_width', 500),
+                            get_ui_constant('update_dialog', 'main_min_height', 450))
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -164,7 +165,8 @@ class UpdateCheckDialog(QDialog):
 
     def _setup_ui(self):
         self.setWindowTitle(tr("about_check_update"))
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(get_ui_constant('update_dialog', 'download_min_width', 400),
+                            get_ui_constant('update_dialog', 'download_min_height', 300))
         self.setModal(True)
 
         self._layout = QVBoxLayout(self)
@@ -301,7 +303,7 @@ class UpdateCheckDialog(QDialog):
         self._action_btn.setEnabled(False)
         self._cancel_btn.setEnabled(False)
 
-        success, message = self._update_service.install_update(self._download_path)
+        success, message = self._update_service.install_update(self._download_path, self._update_info.sha256)
 
         if success:
             self._start_update_complete_watcher()
@@ -376,7 +378,8 @@ class UpdateNotificationDialog(QDialog):
 
     def _setup_ui(self):
         self.setWindowTitle(tr("update_available_title"))
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(get_ui_constant('update_dialog', 'changelog_min_width', 400),
+                            get_ui_constant('update_dialog', 'changelog_min_height', 300))
         self.setModal(True)
 
         layout = QVBoxLayout(self)

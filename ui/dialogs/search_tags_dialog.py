@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..i18n import tr
-from ..styles import refresh_widget_style
+from ..styles import refresh_widget_style, get_ui_constant
 from ..toast_widget import ToastManager
 
 
@@ -28,7 +28,8 @@ class SearchTagsDialog(QDialog):
         super().__init__(parent)
         self._base_font_size = base_font_size
         self.setWindowTitle(tr("search_tags_title"))
-        self.setMinimumSize(650, 500)
+        self.setMinimumSize(get_ui_constant('search_tags_dialog', 'min_width', 650),
+                            get_ui_constant('search_tags_dialog', 'min_height', 500))
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.Window)
         self._setup_ui()
 

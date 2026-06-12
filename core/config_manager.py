@@ -74,6 +74,16 @@ class ConfigManager:
         settings = json_manager.load_from_file(app_settings_path, default={})
         return settings.get("language", "zh_CN")
 
+    @staticmethod
+    def get_saved_last_game() -> str:
+        app_dir = get_app_data_dir()
+        config_dir = os.path.join(app_dir, "config")
+        app_settings_path = os.path.join(config_dir, "app_settings.json")
+
+        json_manager = get_json_manager(config_dir)
+        settings = json_manager.load_from_file(app_settings_path, default={})
+        return settings.get("last_game", "")
+
     def __init__(self, app_data_dir: str = None, game_adapter=None, game_id: str = None):
         if app_data_dir:
             self.config_dir = os.path.join(app_data_dir, self.CONFIG_DIR)
@@ -148,7 +158,20 @@ class ConfigManager:
             game_info = self._game_adapter.get_game_info()
             if game_info:
                 return f"{game_info.default_name} - Mods Manager"
-        return self.TOOL_NAME
+        return self._load_tool_name()
+
+    def _load_tool_name(self) -> str:
+        try:
+            from utils.file_utils import get_resource_path
+            import json
+            app_info_path = get_resource_path("config/app_info.json")
+            if os.path.exists(app_info_path):
+                with open(app_info_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data.get("tool_name", "Mods Manager")
+        except Exception:
+            pass
+        return "Mods Manager"
 
     def _load_app_settings(self) -> dict:
         return self._json.load_with_defaults(

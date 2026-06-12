@@ -29,16 +29,21 @@ class ColorOption:
 
 
 # 默认颜色调色板 - 这些是通用颜色，不随主题变化
-_DEFAULT_COLOR_PALETTE = {
-    "color_red": "#FF6B6B",
-    "color_green": "#4ECDC4",
-    "color_blue": "#4A90D9",
-    "color_yellow": "#F1C40F",
-    "color_purple": "#9B59B6",
-    "color_orange": "#E67E22",
-    "color_pink": "#E91E63",
-    "color_cyan": "#00BCD4"
-}
+def _get_default_color_palette() -> dict:
+    """从ui_constants.json加载默认颜色调色板"""
+    from ui.styles import _load_ui_constants
+    constants = _load_ui_constants()
+    fallback = constants.get("fallback_colors", {})
+    return fallback.get("default_color_palette", {
+        "color_red": "#FF6B6B",
+        "color_green": "#4ECDC4",
+        "color_blue": "#4A90D9",
+        "color_yellow": "#F1C40F",
+        "color_purple": "#9B59B6",
+        "color_orange": "#E67E22",
+        "color_pink": "#E91E63",
+        "color_cyan": "#00BCD4"
+    })
 
 
 def _get_default_tags_from_theme() -> List[TagConfig]:
@@ -48,7 +53,8 @@ def _get_default_tags_from_theme() -> List[TagConfig]:
 
 
 def _get_default_colors() -> List[ColorOption]:
-    return [ColorOption(name, color) for name, color in _DEFAULT_COLOR_PALETTE.items()]
+    palette = _get_default_color_palette()
+    return [ColorOption(name, color) for name, color in palette.items()]
 
 
 class UserConfigManager:
@@ -67,6 +73,7 @@ class UserConfigManager:
     def __init__(self, config_dir: str = "config"):
         self.config_dir = config_dir
         self.config_file_path = os.path.join(config_dir, self.CONFIG_FILE)
+        self._dirty = False
 
         self._json = get_json_manager(config_dir)
 
@@ -124,6 +131,7 @@ class UserConfigManager:
         self.tags = [TagConfig(t.name, t.color, t.enabled) for t in self.DEFAULT_TAGS]
         self.colors = [ColorOption(c.name_key, c.color, c.enabled) for c in self.DEFAULT_COLORS]
         self.custom_tag_colors = {}
+        self._mark_dirty()
         self.save_config()
 
     def _ensure_defaults(self):
@@ -131,16 +139,23 @@ class UserConfigManager:
         for default_color in self.DEFAULT_COLORS:
             if default_color.name_key not in existing_color_names:
                 self.colors.append(ColorOption(default_color.name_key, default_color.color, True))
+                self._mark_dirty()
 
         self.save_config()
 
     def save_config(self):
+        if not self._dirty:
+            return
         data = {
             "tags": [self._serialize_tag(t) for t in self.tags],
             "colors": [self._serialize_color(c) for c in self.colors],
             "custom_tag_colors": self.custom_tag_colors,
         }
         self._json.save_to_file(data, self.config_file_path)
+        self._dirty = False
+
+    def _mark_dirty(self):
+        self._dirty = True
 
     def get_all_tags(self) -> List[TagConfig]:
         return self.tags.copy()
@@ -171,6 +186,7 @@ class UserConfigManager:
 
         self.tags.append(TagConfig(name, color, True))
         self.custom_tag_colors[name] = color
+        self._mark_dirty()
         self.save_config()
         return True
 
@@ -178,6 +194,7 @@ class UserConfigManager:
         self.tags = [t for t in self.tags if t.name != name]
         if name in self.custom_tag_colors:
             del self.custom_tag_colors[name]
+        self._mark_dirty()
         self.save_config()
         return True
 
@@ -185,6 +202,7 @@ class UserConfigManager:
         for tag in self.tags:
             if tag.name == name:
                 tag.enabled = enabled
+                self._mark_dirty()
                 self.save_config()
                 return True
         return False
@@ -194,6 +212,7 @@ class UserConfigManager:
             if tag.name == name:
                 tag.color = color
                 self.custom_tag_colors[name] = color
+                self._mark_dirty()
                 self.save_config()
                 return True
         return False
@@ -210,6 +229,7 @@ class UserConfigManager:
                 return False
 
         self.colors.append(ColorOption(name_key, color, True, custom_name))
+        self._mark_dirty()
         self.save_config()
         return True
 
@@ -219,6 +239,7 @@ class UserConfigManager:
             return self.set_color_enabled(color, False)
 
         self.colors = [c for c in self.colors if c.color.lower() != color.lower()]
+        self._mark_dirty()
         self.save_config()
         return True
 
@@ -226,6 +247,7 @@ class UserConfigManager:
         for c in self.colors:
             if c.color.lower() == color.lower():
                 c.enabled = enabled
+                self._mark_dirty()
                 self.save_config()
                 return True
         return False
@@ -234,6 +256,7 @@ class UserConfigManager:
         for c in self.colors:
             if c.color.lower() == old_color.lower():
                 c.color = new_color
+                self._mark_dirty()
                 self.save_config()
                 return True
         return False
@@ -242,6 +265,7 @@ class UserConfigManager:
         for c in self.colors:
             if c.color.lower() == color.lower():
                 c.custom_name = custom_name
+                self._mark_dirty()
                 self.save_config()
                 return True
         return False
@@ -252,10 +276,12 @@ class UserConfigManager:
 
     def reset_tags_to_default(self):
         self.tags = [TagConfig(t.name, t.color, True) for t in self.DEFAULT_TAGS]
+        self._mark_dirty()
         self.save_config()
 
     def reset_colors_to_default(self):
         self.colors = [ColorOption(c.name_key, c.color, True) for c in self.DEFAULT_COLORS]
+        self._mark_dirty()
         self.save_config()
 
     def reset_all_to_default(self):

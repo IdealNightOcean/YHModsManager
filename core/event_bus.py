@@ -55,6 +55,7 @@ class EventBus(QObject):
         self._listeners: Dict[EventType, List[Callable[[Event], None]]] = {
             event_type: [] for event_type in EventType
         }
+        self._global_listeners: List[Callable[[Event], None]] = []
 
     @classmethod
     def get_instance(cls) -> "EventBus":
@@ -66,6 +67,11 @@ class EventBus(QObject):
         if listener not in self._listeners[event_type]:
             self._listeners[event_type].append(listener)
 
+    def subscribe_to_all(self, listener: Callable[[Event], None]):
+        """订阅所有事件类型"""
+        if listener not in self._global_listeners:
+            self._global_listeners.append(listener)
+
     def unsubscribe(self, event_type: EventType, listener: Callable[[Event], None]):
         if listener in self._listeners[event_type]:
             self._listeners[event_type].remove(listener)
@@ -76,6 +82,12 @@ class EventBus(QObject):
                 listener(event)
             except Exception as e:
                 logger.error(f"Error in listener for {event.event_type}: {e}")
+
+        for listener in self._global_listeners:
+            try:
+                listener(event)
+            except Exception as e:
+                logger.error(f"Error in global listener for {event.event_type}: {e}")
 
         self.event_emitted.emit(event)
 
@@ -128,6 +140,7 @@ class EventBus(QObject):
     def clear_all_listeners(self):
         for event_type in EventType:
             self._listeners[event_type].clear()
+        self._global_listeners.clear()
 
 
 def get_event_bus() -> EventBus:

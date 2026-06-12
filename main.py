@@ -52,7 +52,9 @@ def main():
     user_config_dir = os.path.join(app_dir, "config")
     init_theme_manager(config_dir=user_config_dir)
 
-    DraggableListWidget.set_game_mime_type("bannerlord")
+    last_game_id = ConfigManager.get_saved_last_game()
+    if last_game_id:
+        DraggableListWidget.set_game_mime_type(last_game_id)
     window = MainWindow()
 
     crash_handler.update_crash_info({

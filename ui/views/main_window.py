@@ -33,6 +33,7 @@ from ui.views.mixins import (
 )
 from ui.views.mod_update_view import ModUpdateView
 from ui.widgets import InfoPanel, ListPanel
+from ui.widgets.mod_list_item import DelegateDataProvider
 from ui.widgets.mod_update_table import LoadingOverlay
 from utils.debouncer import Debouncer
 from utils.list_selection import ListSelectionManager
@@ -125,6 +126,7 @@ class MainWindow(
         self.current_profile_name: str = ""
         self._selection_manager = ListSelectionManager()
         self._selection_just_changed: bool = False
+        self._delegate_data_provider = DelegateDataProvider()
         self.scan_worker: Optional[ScanWorker] = None
 
         self.disabled_search_debouncer = SearchDebouncer(self._do_filter_disabled)
@@ -151,6 +153,9 @@ class MainWindow(
 
         from plugin_system.plugin_events import get_event_bus as get_plugin_event_bus, PluginEventType
         get_plugin_event_bus().subscribe(PluginEventType.MOD_HIGHLIGHT_RULES_CHANGED, self._on_highlight_rules_changed)
+
+        from core.event_bridge import init_event_bridge
+        init_event_bridge()
 
     def _init_ui(self):
         self._update_window_title()
@@ -222,7 +227,7 @@ class MainWindow(
         self._loading_overlay.hide()
 
     def _create_disabled_panel(self) -> QWidget:
-        self.disabled_panel = ListPanel(ListType.DISABLED, self.base_font_size)
+        self.disabled_panel = ListPanel(ListType.DISABLED, self.base_font_size, data_provider=self._delegate_data_provider)
         self.disabled_list = self.disabled_panel.get_list_widget()
         self.disabled_search = self.disabled_panel.search_input
 
@@ -243,7 +248,7 @@ class MainWindow(
         return self.disabled_panel
 
     def _create_enabled_panel(self) -> QWidget:
-        self.enabled_panel = ListPanel(ListType.ENABLED, self.base_font_size)
+        self.enabled_panel = ListPanel(ListType.ENABLED, self.base_font_size, data_provider=self._delegate_data_provider)
         self.enabled_list = self.enabled_panel.get_list_widget()
         self.enabled_search = self.enabled_panel.search_input
 

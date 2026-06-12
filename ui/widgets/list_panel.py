@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
 
 from yh_mods_manager_sdk import ListType, ModType
 from utils.icons import get_mod_type_icon, get_icon
-from .mod_list_item import ModListDelegate
+from .mod_list_item import ModListDelegate, DelegateDataProvider
 from ..draggable_list import DraggableListWidget
 from ..i18n import tr
 from ..styles import refresh_widget_style, refresh_widgets_style, get_calculated_font_size, get_ui_constant, FontSize
@@ -35,11 +35,13 @@ class ListPanel(QWidget):
     type_filter_changed = pyqtSignal(int)
     filter_mode_changed = pyqtSignal(bool)
 
-    def __init__(self, list_type: ListType, base_font_size: int = 14, parent=None):
+    def __init__(self, list_type: ListType, base_font_size: int = 14, parent=None,
+                 data_provider: DelegateDataProvider = None):
         super().__init__(parent)
         self.list_type = list_type
         self.base_font_size = base_font_size
         self._filter_only_mode = True
+        self._data_provider = data_provider or DelegateDataProvider()
         self._config = _get_list_panel_config()
         self._init_ui()
 
@@ -105,7 +107,7 @@ class ListPanel(QWidget):
         list_container_layout.setContentsMargins(0, 0, 0, 0)
 
         self.list_widget = DraggableListWidget(self.list_type)
-        self.list_widget.setItemDelegate(ModListDelegate(self.list_widget, self.base_font_size))
+        self.list_widget.setItemDelegate(ModListDelegate(self.list_widget, self.base_font_size, self._data_provider))
         self.list_widget.setProperty("listWidgetType", "mod_list")
         list_container_layout.addWidget(self.list_widget)
         layout.addWidget(list_container)

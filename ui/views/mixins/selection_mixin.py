@@ -57,6 +57,7 @@ class SelectionMixin:
             self._update_info_panel(mod)
         else:
             self._update_info_panel(None)
+        self._update_delegate_data()
         self.enabled_list.viewport().update()
         self.disabled_list.viewport().update()
         dep_widget = self.enabled_list.get_dependency_widget()
@@ -73,6 +74,23 @@ class SelectionMixin:
                 "is_multi": self._selection_manager.is_multi_select()
             }
         )
+
+    def _update_delegate_data(self):
+        """更新DelegateDataProvider，为ModListDelegate的paint()提供数据"""
+        all_mod_ids = [mod.id for mod in self.mod_manager.all_mods]
+        self._delegate_data_provider.update(
+            selection_manager=self._selection_manager,
+            mod_manager=self.mod_manager,
+            all_mod_ids=all_mod_ids,
+        )
+        # 批量更新插件高亮
+        from core.manager_collection import get_manager_collection
+        manager_collection = get_manager_collection()
+        highlight_manager = manager_collection.get_highlight_rule_manager()
+        if highlight_manager:
+            for mod in self.mod_manager.all_mods:
+                highlight = highlight_manager.get_highlight(mod)
+                self._delegate_data_provider.set_plugin_highlight(mod.id, highlight)
 
     def _clear_selection(self):
         self._selection_manager.clear_selection()

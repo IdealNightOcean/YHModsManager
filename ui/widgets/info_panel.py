@@ -140,7 +140,7 @@ class InfoPanel(QWidget):
         type_layout.setContentsMargins(0, 0, 0, 0)
         type_layout.setSpacing(4)
         self.type_icon_label = QLabel()
-        self.type_icon_label.setFixedSize(16, 16)
+        self.type_icon_label.setFixedSize(get_ui_constant('info_panel', 'type_icon_size', 16), get_ui_constant('info_panel', 'type_icon_size', 16))
         self.type_icon_label.hide()
         type_layout.addWidget(self.type_icon_label)
         self.type_badge = ElidedLabel("--", copyable=True)
@@ -671,7 +671,8 @@ class InfoPanel(QWidget):
 
             if color_option.color.lower() not in default_colors:
                 delete_btn = QPushButton("×")
-                delete_btn.setFixedSize(12, 12)
+                delete_btn.setFixedSize(get_ui_constant('info_panel', 'delete_btn_size', 12),
+                                       get_ui_constant('info_panel', 'delete_btn_size', 12))
                 delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 delete_btn.setProperty("buttonType", "delete_color")
                 delete_btn.clicked.connect(lambda checked, c=color_option.color: self._delete_custom_color(c))
@@ -749,7 +750,8 @@ class InfoPanel(QWidget):
         copy_icon = get_action_icon(ActionTypes.COPY, 14)
         copy_btn = QPushButton()
         copy_btn.setIcon(copy_icon)
-        copy_btn.setFixedSize(20, 20)
+        copy_btn.setFixedSize(get_ui_constant('info_panel', 'action_btn_size', 20),
+                              get_ui_constant('info_panel', 'action_btn_size', 20))
         copy_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         copy_btn.setProperty("buttonType", "icon_btn")
         copy_btn.clicked.connect(lambda checked, d=actual_mod_id, btn=copy_btn: self.copy_mod_name(d, btn))
@@ -758,7 +760,8 @@ class InfoPanel(QWidget):
         locate_icon = get_action_icon(ActionTypes.LOCATE, 14)
         locate_btn = QPushButton()
         locate_btn.setIcon(locate_icon)
-        locate_btn.setFixedSize(20, 20)
+        locate_btn.setFixedSize(get_ui_constant('info_panel', 'action_btn_size', 20),
+                                get_ui_constant('info_panel', 'action_btn_size', 20))
         locate_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         locate_btn.setProperty("buttonType", "icon_btn")
         if dep_mod:

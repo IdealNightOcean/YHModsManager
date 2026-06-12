@@ -86,7 +86,20 @@ class ModOperations:
                 target_list.addItem(item)
             moved_items.append(item)
 
+        # 重新编号两个列表中的所有项，确保序号正确
+        self._renumber_list(source_list)
+        self._renumber_list(target_list)
+
         return moved_items
+
+    @staticmethod
+    def _renumber_list(list_widget):
+        """重新编号列表中的所有项，确保order字段与实际位置一致"""
+        for i in range(list_widget.count()):
+            item = list_widget.item(i)
+            if item and hasattr(item, 'order'):
+                item.order = i + 1
+                item.update_display()
 
     def reorder_list(self, list_type: ListType) -> List[str]:
         if list_type == ListType.ENABLED:

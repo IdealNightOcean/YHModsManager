@@ -209,7 +209,7 @@ class ModManager:
         affected = list(self._enabled_mod_ids)
         self._enabled_mod_ids.clear()
         self._enabled_mod_order.clear()
-        self._disabled_mod_order.clear()
+        self._disabled_mod_order = [mod.id for mod in self._all_mods if mod.id not in self._enabled_mod_ids]
 
         return ModOperationResult(True, affected_mods=affected)
 
@@ -245,7 +245,7 @@ class ModManager:
             return False, [], "Resolver not initialized"
 
         try:
-            sorted_ids = self._resolver.topological_sort(list(self._enabled_mod_ids))
+            sorted_ids, missing_deps = self._resolver.topological_sort(list(self._enabled_mod_ids))
             self._enabled_mod_order = sorted_ids.copy()
 
             for mod_id in sorted_ids:
