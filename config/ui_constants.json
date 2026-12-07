@@ -39,10 +39,6 @@
     "default_bg_alpha": 220
   },
   "mod_list_item": {
-    "status_bar_width": 4,
-    "order_box_width": 28,
-    "order_box_height": 20,
-    "info_box_padding": 8,
     "box_spacing": 6,
     "border_radius": 6,
     "order_font_size": 9,
@@ -57,13 +53,9 @@
     "status_icon_spacing": 2
   },
   "dependency_lines": {
-    "item_height": 40,
     "line_width": 0.8,
     "highlight_line_width": 1.6,
-    "default_alpha": 200,
     "highlight_alpha": 255,
-    "line_offset_step": 6,
-    "info_box_margin": 50,
     "max_line_area_width": 56,
     "scrollbar_width": 10,
     "scrollbar_margin": 4,
@@ -73,6 +65,7 @@
   "legend_widget": {
     "item_height": 22,
     "min_width": 140,
+    "min_height": 100,
     "collapsed_min_width": 40
   },
   "color_button": {
@@ -83,6 +76,7 @@
     "max_width": 450,
     "preview_image_max_height": 200,
     "tag_button_height": 24,
+    "tag_button_border_radius": 10,
     "tag_combo_min_width": 150,
     "custom_name_label_min_width": 60,
     "form_label_min_width": 70,
@@ -112,13 +106,24 @@
   },
   "game_settings_dialog": {
     "main_min_width": 700,
+    "main_min_height": 850,
     "game_item_min_width": 500
   },
   "validation_result_dialog": {
-    "min_width": 550
+    "min_width": 550,
+    "min_height": 400,
+    "spacing": 12,
+    "margin": 16,
+    "scroll_margin": 8,
+    "scroll_spacing": 4
   },
   "missing_mods_dialog": {
-    "min_width": 550
+    "min_width": 550,
+    "min_height": 400,
+    "spacing": 12,
+    "margin": 16,
+    "scroll_margin": 8,
+    "scroll_spacing": 4
   },
   "about_dialog": {
     "min_width": 450,
@@ -137,11 +142,14 @@
     "min_height": 500
   },
   "profile_bar": {
-    "profile_combo_min_width": 200
+    "profile_combo_min_width": 200,
+    "bottom_margin": 5
   },
   "main_window": {
     "min_width": 1200,
     "min_height": 700,
+    "central_margin": 5,
+    "central_spacing": 5,
     "lists_splitter_sizes": [
       300,
       500,
@@ -164,6 +172,7 @@
     "xlarge": 24
   },
   "font_sizes": {
+    "very_tiny": -8,
     "tiny": -4,
     "small": -2,
     "base": 0,
@@ -175,9 +184,6 @@
   "debounce": {
     "search_delay": 300,
     "dependency_update_delay": 5,
-    "validate_delay": 8,
-    "dependency_lines_delay": 16,
-    "default_delay": 100,
-    "update_check_cache_duration": 600
+    "validate_delay": 8
   }
 }

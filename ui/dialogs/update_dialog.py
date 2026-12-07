@@ -3,30 +3,29 @@
 包含更新日志展示、更新检查、更新进度等对话框
 """
 
-import logging
-import os
-from typing import Optional
+from collections.abc import Callable
+from typing import Any, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QFileSystemWatcher
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QWidget, QFrame, QScrollArea, QProgressBar, QMessageBox,
     QCheckBox
 )
 
-from services.update_service import get_update_service, UpdateInfo
+from services.update_service import get_update_service, UpdateInfo, UpdateService
 from ui.i18n import tr
 from ui.styles import refresh_widget_style, get_ui_constant
 from ui.theme_manager import get_color
+from yh_mods_manager_sdk.ui_enums import PropertyName, ButtonType
+from ui.ui_enums import LabelType, ScrollAreaType, FrameType
 from utils.icons import get_icon
-
-logger = logging.getLogger(__name__)
-
+from workers.background_task_worker import BackgroundTaskWorker
 
 class ChangelogDialog(QDialog):
-    def __init__(self, parent=None, base_font_size: int = 12, limit: int = 5):
+    def __init__(self, parent=None, *, limit: int = 5):
         super().__init__(parent)
-        self._base_font_size = base_font_size
         self._limit = limit
         self._update_service = get_update_service()
         self._setup_ui()
@@ -41,14 +40,14 @@ class ChangelogDialog(QDialog):
         layout.setSpacing(12)
 
         title_label = QLabel(tr("about_changelog"))
-        title_label.setProperty("labelType", "dialog_title")
+        title_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_TITLE.value)
         refresh_widget_style(title_label)
         layout.addWidget(title_label)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setProperty("scrollAreaType", "changelog")
+        scroll.setProperty(PropertyName.SCROLL_AREA_TYPE.value, ScrollAreaType.CHANGELOG.value)
 
         content_widget = QWidget()
         content_layout = QVBoxLayout(content_widget)
@@ -63,7 +62,7 @@ class ChangelogDialog(QDialog):
             if i < len(entries) - 1:
                 line = QFrame()
                 line.setFrameShape(QFrame.Shape.HLine)
-                line.setProperty("frameType", "separator")
+                line.setProperty(PropertyName.FRAME_TYPE.value, FrameType.SEPARATOR.value)
                 refresh_widget_style(line)
                 content_layout.addWidget(line)
 
@@ -85,12 +84,12 @@ class ChangelogDialog(QDialog):
         header_layout = QHBoxLayout()
 
         version_label = QLabel(f"v{entry.version}")
-        version_label.setProperty("labelType", "changelog_version")
+        version_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.CHANGELOG_VERSION.value)
         refresh_widget_style(version_label)
         header_layout.addWidget(version_label)
 
         date_label = QLabel(entry.date)
-        date_label.setProperty("labelType", "changelog_date")
+        date_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.CHANGELOG_DATE.value)
         refresh_widget_style(date_label)
         header_layout.addWidget(date_label)
 
@@ -99,7 +98,7 @@ class ChangelogDialog(QDialog):
 
         for change in entry.changes:
             change_label = QLabel(f"• {change}")
-            change_label.setProperty("labelType", "changelog_item")
+            change_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.CHANGELOG_ITEM.value)
             change_label.setWordWrap(True)
             refresh_widget_style(change_label)
             layout.addWidget(change_label)
@@ -107,61 +106,33 @@ class ChangelogDialog(QDialog):
         return widget
 
 
-class UpdateCheckWorker(QThread):
-    finished = pyqtSignal(bool, object)
-    error = pyqtSignal(str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._update_service = get_update_service()
-
-    def run(self):
-        try:
-            has_update, update_info = self._update_service.check_for_updates()
-            self.finished.emit(has_update, update_info)
-        except Exception as e:
-            logger.error(f"Error checking for updates: {e}", exc_info=True)
-            self.error.emit(str(e))
-
-
-class UpdateDownloadWorker(QThread):
+class _UpdateDownloadWorker(BackgroundTaskWorker):
     progress = pyqtSignal(int, int)
-    finished = pyqtSignal(str)
-    error = pyqtSignal(str)
 
-    def __init__(self, update_info: UpdateInfo, parent=None):
-        super().__init__(parent)
-        self._update_service = get_update_service()
-        self._update_info = update_info
-
-    def run(self):
-        try:
-            download_path = self._update_service.download_update(
-                self._update_info,
-                lambda current, total: self.progress.emit(current, total)
-            )
-            if download_path:
-                self.finished.emit(download_path)
-            else:
-                self.error.emit(tr("update_download_failed"))
-        except Exception as e:
-            logger.error(f"Error downloading update: {e}", exc_info=True)
-            self.error.emit(str(e))
+    def __init__(self, service: UpdateService, update_info: UpdateInfo, parent=None):
+        super().__init__(
+            lambda: service.download_update(update_info, self.progress.emit, cancelled=self.is_cancelled),
+            parent,
+        )
 
 
 class UpdateCheckDialog(QDialog):
-    def __init__(self, parent=None, base_font_size: int = 12):
+    def __init__(self, parent=None, *, update_info: UpdateInfo | None = None):
         super().__init__(parent)
-        self._base_font_size = base_font_size
         self._update_service = get_update_service()
         self._update_info: Optional[UpdateInfo] = None
         self._download_path: Optional[str] = None
-        self._check_worker: Optional[UpdateCheckWorker] = None
-        self._download_worker: Optional[UpdateDownloadWorker] = None
-        self._file_watcher: Optional[QFileSystemWatcher] = None
+        self._worker: BackgroundTaskWorker | None = None
+        self._update_timer = QTimer(self)
+        self._update_timer.timeout.connect(self._check_update_complete)
+        self._update_checks_remaining = 0
         self._updating: bool = False
+        self._pending_result: int | None = None
         self._setup_ui()
-        self._start_check()
+        if update_info is None:
+            self._start_check()
+        else:
+            self._on_check_finished(True, update_info)
 
     def _setup_ui(self):
         self.setWindowTitle(tr("about_check_update"))
@@ -173,7 +144,7 @@ class UpdateCheckDialog(QDialog):
         self._layout.setSpacing(16)
 
         self._status_label = QLabel(tr("update_checking"))
-        self._status_label.setProperty("labelType", "dialog_status")
+        self._status_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_STATUS.value)
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         refresh_widget_style(self._status_label)
         self._layout.addWidget(self._status_label)
@@ -196,7 +167,7 @@ class UpdateCheckDialog(QDialog):
         self._button_layout.addWidget(self._action_btn)
 
         self._cancel_btn = QPushButton(tr("cancel"))
-        self._cancel_btn.clicked.connect(self._on_cancel)
+        self._cancel_btn.clicked.connect(self.reject)
         self._cancel_btn.setVisible(False)
         self._button_layout.addWidget(self._cancel_btn)
 
@@ -204,12 +175,17 @@ class UpdateCheckDialog(QDialog):
 
     def _start_check(self):
         self._status_label.setText(tr("update_checking"))
-        self._check_worker = UpdateCheckWorker(self)
-        self._check_worker.finished.connect(self._on_check_finished)
-        self._check_worker.error.connect(self._on_check_error)
-        self._check_worker.start()
+        self._progress_bar.setRange(0, 0)
+        self._progress_bar.setVisible(True)
+        self._action_btn.setEnabled(False)
+        self._cancel_btn.setVisible(True)
+        worker = BackgroundTaskWorker(lambda: self._update_service.check_for_updates(raise_on_error=True), self)
+        self._start_task(worker, lambda result: self._on_check_finished(*result), self._on_check_error)
 
     def _on_check_finished(self, has_update: bool, update_info: Optional[UpdateInfo]):
+        self._progress_bar.setVisible(False)
+        self._action_btn.setEnabled(True)
+        self._cancel_btn.setVisible(False)
         if has_update and update_info:
             self._update_info = update_info
             self._show_update_available(update_info)
@@ -217,26 +193,39 @@ class UpdateCheckDialog(QDialog):
             self._status_label.setText(tr("update_no_update"))
 
     def _on_check_error(self, error: str):
+        self._progress_bar.setVisible(False)
+        self._action_btn.setEnabled(True)
+        self._cancel_btn.setVisible(False)
         self._status_label.setText(f"{tr('update_check_failed')}: {error}")
 
     def _show_update_available(self, update_info: UpdateInfo):
-        self._status_label.setText(tr("update_available").format(version=update_info.version))
-        self._status_label.setProperty("labelType", "dialog_status_success")
-        refresh_widget_style(self._status_label)
-
+        status = "update_breaking_available" if update_info.breaking_change else "update_available"
+        self._status_label.setText(tr(status).format(version=update_info.version))
+        self._status_label.setWordWrap(True)
         self._info_widget.setVisible(True)
+
+        if update_info.breaking_change:
+            self._info_layout.addWidget(_breaking_update_notice())
+            self._cancel_btn.setText(tr("update_release_page"))
+            self._cancel_btn.clicked.disconnect()
+            self._cancel_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(update_info.release_url)))
+            self._cancel_btn.setVisible(bool(update_info.release_url))
+            return
+
+        self._status_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_STATUS_SUCCESS.value)
+        refresh_widget_style(self._status_label)
 
         for i in reversed(range(self._info_layout.count())):
             self._info_layout.itemAt(i).widget().deleteLater()
 
         version_label = QLabel(f"{tr('update_new_version')}: v{update_info.version}")
-        version_label.setProperty("labelType", "update_info")
+        version_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
         refresh_widget_style(version_label)
         self._info_layout.addWidget(version_label)
 
         size_mb = update_info.file_size / (1024 * 1024)
         size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
-        size_label.setProperty("labelType", "update_info")
+        size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
         refresh_widget_style(size_label)
         self._info_layout.addWidget(size_label)
 
@@ -247,27 +236,34 @@ class UpdateCheckDialog(QDialog):
         self._cancel_btn.setVisible(True)
 
     def _start_download(self):
-        if not self._update_info:
+        if (self._worker is not None or self._updating or not self._update_info
+                or self._update_info.breaking_change):
             return
 
         self._status_label.setText(tr("update_downloading"))
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
         self._action_btn.setEnabled(False)
-        self._cancel_btn.setEnabled(False)
 
-        self._download_worker = UpdateDownloadWorker(self._update_info, self)
-        self._download_worker.progress.connect(self._on_download_progress)
-        self._download_worker.finished.connect(self._on_download_finished)
-        self._download_worker.error.connect(self._on_download_error)
-        self._download_worker.start()
+        worker = _UpdateDownloadWorker(self._update_service, self._update_info, self)
+        worker.progress.connect(self._on_download_progress)
+        self._start_task(worker, self._on_download_finished, self._on_download_error)
 
     def _on_download_progress(self, current: int, total: int):
+        if self._pending_result is not None:
+            return
         if total > 0:
+            self._progress_bar.setRange(0, 100)
             percent = int(current * 100 / total)
             self._progress_bar.setValue(percent)
+        else:
+            self._progress_bar.setRange(0, 0)
 
-    def _on_download_finished(self, download_path: str):
+    def _on_download_finished(self, download_path: str | None):
+        if not download_path:
+            self._on_download_error(tr("update_download_failed"))
+            return
         self._download_path = download_path
         self._status_label.setText(tr("update_download_complete"))
         self._progress_bar.setVisible(False)
@@ -285,7 +281,8 @@ class UpdateCheckDialog(QDialog):
         self._cancel_btn.setEnabled(True)
 
     def _install_update(self):
-        if not self._download_path:
+        if (self._worker is not None or self._updating or not self._download_path
+                or not self._update_info or self._update_info.breaking_change):
             return
 
         reply = QMessageBox.question(
@@ -300,79 +297,127 @@ class UpdateCheckDialog(QDialog):
 
         self._updating = True
         self._status_label.setText(tr("update_installing"))
+        self._progress_bar.setRange(0, 0)
+        self._progress_bar.setVisible(True)
         self._action_btn.setEnabled(False)
         self._cancel_btn.setEnabled(False)
+        download_path = self._download_path
+        sha256 = self._update_info.sha256 if self._update_info else ""
+        worker = BackgroundTaskWorker(
+            lambda: self._update_service.install_update(download_path, sha256), self
+        )
+        self._start_task(worker, self._on_install_finished, self._finish_update_with_error)
 
-        success, message = self._update_service.install_update(self._download_path, self._update_info.sha256)
-
+    def _on_install_finished(self, result: tuple[bool, str] | None):
+        if result is None:
+            self._finish_update_with_error(tr("update_install_failed"))
+            return
+        success, message = result
         if success:
             self._start_update_complete_watcher()
-            self._update_service.execute_update_restart()
-            self._status_label.setText(tr("update_waiting_complete"))
+            if self._update_service.execute_update_restart():
+                self._status_label.setText(tr("update_waiting_complete"))
+            else:
+                self._finish_update_with_error(tr("update_install_failed"))
         else:
-            self._updating = False
-            QMessageBox.critical(
-                self,
-                tr("update_install"),
-                f"{tr('update_install_failed')}: {message}"
-            )
-            self._action_btn.setEnabled(True)
-            self._cancel_btn.setEnabled(True)
+            if message == "update_platform_unsupported":
+                message = tr(message)
+            self._finish_update_with_error(f"{tr('update_install_failed')}: {message}")
 
     def _start_update_complete_watcher(self):
-        marker_path = self._update_service.get_update_complete_marker_path()
-        marker_dir = os.path.dirname(marker_path)
-        
-        self._file_watcher = QFileSystemWatcher(self)
-        self._file_watcher.addPath(marker_dir)
-        self._file_watcher.directoryChanged.connect(self._check_update_complete)
-        self._file_watcher.fileChanged.connect(self._check_update_complete)
+        self._update_service.consume_update_marker()
+        self._update_checks_remaining = 240
+        self._update_timer.start(500)
+
+    def _finish_update_with_error(self, message: str):
+        self._update_timer.stop()
+        self._updating = False
+        self._progress_bar.setVisible(False)
+        self._action_btn.setEnabled(True)
+        self._cancel_btn.setEnabled(True)
+        QMessageBox.critical(self, tr("update_install"), message)
 
     def _check_update_complete(self):
-        if self._update_service.check_update_complete_marker():
-            if self._file_watcher:
-                self._file_watcher.deleteLater()
-                self._file_watcher = None
+        status = self._update_service.consume_update_marker()
+        if status is None:
+            self._update_checks_remaining -= 1
+            if self._update_checks_remaining <= 0:
+                self._finish_update_with_error(tr("update_install_failed"))
+            return
+        if status != "completed":
+            self._finish_update_with_error(tr("update_install_failed"))
+            return
+        self._update_timer.stop()
+        self._progress_bar.setVisible(False)
             
-            QMessageBox.information(
-                self,
-                tr("update_install"),
-                tr("update_complete_restart")
-            )
-            self.accept()
-            if self.parent():
-                from PyQt6.QtWidgets import QWidget
-                parent = self.parent()
-                while parent.parent():
-                    parent = parent.parent()
-                if isinstance(parent, QWidget):
-                    parent.close()
+        QMessageBox.information(
+            self,
+            tr("update_install"),
+            tr("update_complete_restart")
+        )
+        self._updating = False
+        self.accept()
+        if self.parent():
+            from PyQt6.QtWidgets import QWidget
+            parent = self.parent()
+            while parent.parent():
+                parent = parent.parent()
+            if isinstance(parent, QWidget):
+                parent.close()
+
+    def _start_task(
+        self, worker: BackgroundTaskWorker, ready: Callable[[Any], None], failed: Callable[[str], None],
+    ):
+        self._worker = worker
+        worker.finished.connect(lambda: self._complete_task(worker, ready, failed))
+        worker.start()
+
+    def _complete_task(
+        self, worker: BackgroundTaskWorker, ready: Callable[[Any], None], failed: Callable[[str], None],
+    ):
+        if self._worker is not worker:
+            return
+        self._worker = None
+        worker.deleteLater()
+        if self._pending_result is not None:
+            result, self._pending_result = self._pending_result, None
+            super().done(result)
+            return
+        try:
+            outcome = worker.result()
+        except OSError as error:
+            failed(str(error))
+        else:
+            ready(outcome)
 
     def closeEvent(self, event):
-        if self._updating:
+        if self._updating or self._worker is not None:
             event.ignore()
-        else:
-            if self._check_worker and self._check_worker.isRunning():
-                self._check_worker.terminate()
-            if self._download_worker and self._download_worker.isRunning():
-                self._download_worker.terminate()
-            super().closeEvent(event)
+            self.reject()
+            return
+        super().closeEvent(event)
 
-    def _on_cancel(self):
-        if self._check_worker and self._check_worker.isRunning():
-            self._check_worker.terminate()
-        if self._download_worker and self._download_worker.isRunning():
-            self._download_worker.terminate()
-        self.reject()
+    def done(self, result: int):
+        if self._updating:
+            return
+        if self._worker is None:
+            super().done(result)
+        elif self._pending_result is None:
+            self._pending_result = result
+            self._worker.cancel()
+            self._action_btn.setEnabled(False)
+            self._cancel_btn.setEnabled(False)
+
+
+def _breaking_update_notice() -> QLabel:
+    label = QLabel(tr("update_breaking_notice"))
+    label.setWordWrap(True)
+    return label
 
 
 class UpdateNotificationDialog(QDialog):
-    update_now = pyqtSignal()
-    disable_check = pyqtSignal()
-
-    def __init__(self, update_info: UpdateInfo, parent=None, base_font_size: int = 12):
+    def __init__(self, update_info: UpdateInfo, parent=None):
         super().__init__(parent)
-        self._base_font_size = base_font_size
         self._update_info = update_info
         self._setup_ui()
 
@@ -391,25 +436,28 @@ class UpdateNotificationDialog(QDialog):
         icon_label.setPixmap(icon.pixmap(32, 32))
         header_layout.addWidget(icon_label)
 
-        title_label = QLabel(tr("update_available_title"))
-        title_label.setProperty("labelType", "dialog_title")
+        title_label = QLabel(tr("update_breaking_available").format(version=self._update_info.version)
+                             if self._update_info.breaking_change else tr("update_available_title"))
+        title_label.setWordWrap(True)
+        title_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_TITLE.value)
         refresh_widget_style(title_label)
         header_layout.addWidget(title_label)
         header_layout.addStretch()
         layout.addLayout(header_layout)
 
-        version_label = QLabel(tr("update_new_version_available").format(
-            current=self._update_info.version
-        ))
-        version_label.setProperty("labelType", "update_info")
-        refresh_widget_style(version_label)
-        layout.addWidget(version_label)
+        if self._update_info.breaking_change:
+            layout.addWidget(_breaking_update_notice())
+        else:
+            version_label = QLabel(tr("update_new_version_available").format(current=self._update_info.version))
+            version_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
+            refresh_widget_style(version_label)
+            layout.addWidget(version_label)
 
-        size_mb = self._update_info.file_size / (1024 * 1024)
-        size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
-        size_label.setProperty("labelType", "update_info")
-        refresh_widget_style(size_label)
-        layout.addWidget(size_label)
+            size_mb = self._update_info.file_size / (1024 * 1024)
+            size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
+            size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
+            refresh_widget_style(size_label)
+            layout.addWidget(size_label)
 
         self._disable_checkbox = QCheckBox(tr("update_disable_check"))
         layout.addWidget(self._disable_checkbox)
@@ -418,25 +466,24 @@ class UpdateNotificationDialog(QDialog):
 
         btn_layout = QHBoxLayout()
 
-        skip_btn = QPushButton(tr("update_skip"))
-        skip_btn.setProperty("buttonType", "standard")
+        skip_btn = QPushButton(tr("ok" if self._update_info.breaking_change else "update_skip"))
+        skip_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
         skip_btn.clicked.connect(self.reject)
         btn_layout.addWidget(skip_btn)
 
         btn_layout.addStretch()
 
-        update_btn = QPushButton(tr("update_now"))
-        update_btn.setProperty("buttonType", "primary")
-        update_btn.clicked.connect(self._on_update_now)
-        btn_layout.addWidget(update_btn)
+        if not self._update_info.breaking_change:
+            update_btn = QPushButton(tr("update_now"))
+            update_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.PRIMARY.value)
+            update_btn.clicked.connect(self.accept)
+            btn_layout.addWidget(update_btn)
+        elif self._update_info.release_url:
+            release_btn = QPushButton(tr("update_release_page"))
+            release_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._update_info.release_url)))
+            btn_layout.addWidget(release_btn)
 
         layout.addLayout(btn_layout)
 
-    def _on_update_now(self):
-        if self._disable_checkbox.isChecked():
-            self.disable_check.emit()
-        self.update_now.emit()
-        self.accept()
-
-    def is_disable_checked(self) -> bool:
+    def disable_checks_requested(self) -> bool:
         return self._disable_checkbox.isChecked()

@@ -2,11 +2,13 @@
 
 **不绑定特定游戏 · 插件驱动**
 
-[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#许可证) [![Python](https://img.shields.io/badge/Python-3.12+-green.svg)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#许可证)
 
-[![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/IdealNightOcean/YHModsManager/total?logo=github&label=Downloads&color=limeGreen%20&link=https%3A%2F%2Fgithub.com%2FIdealNightOcean%2FYHModsManager%2Freleases%2Flatest)](https://github.com/IdealNightOcean/YHModsManager/releases/latest)
+[![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/IdealNightOcean/YHModsManager/total?logo=github&label=Downloads&color=limeGreen%20&link=https%3A%2F%2Fgithub.com%2FIdealNightOcean%2FYHModsManager%2Freleases)](https://github.com/IdealNightOcean/YHModsManager/releases)
 
 [English Documentation](README_EN.md)
+
+[Windows 下载和首次使用](#快速开始) · 便携版内置 Python 和运行依赖，完整解压即可运行。
 
 <div align="center">
 
@@ -182,7 +184,7 @@
 
 | 功能 | 说明 |
 |------|------|
-| 多主题 | 默认主题、深色主题等 |
+| 多主题 | 浅色、深色、绿色主题；绿色主题通过 `extends` 显式继承浅色主题，深色主题独立配置 |
 | 多语言 | 中文、英文等 |
 | 字体调整 | 可以调整界面字体大小 |
 
@@ -193,6 +195,8 @@
 # 插件系统
 
 插件系统是本工具的核心特色。
+
+`.vpkg` 插件包含会在程序启动时执行的 Python 代码，运行权限与主程序相同。目前程序不验证插件签名或发布者身份。只应从信任的来源获取插件，并在放入 `plugins` 目录前核对发布者与包内容。
 
 ## 架构设计
 
@@ -282,21 +286,26 @@ class MyPlugin(FeaturePlugin):
 
 # 快速开始
 
-程序已打包为一键运行的独立可执行文件，无需配置 Python 环境。
+## 在 Windows 上运行便携版
 
-## 运行程序
-
-1. 下载对应平台的可执行文件
-2. 双击运行即可
+1. 到发布页的 **Assets** 中下载 Windows 程序 ZIP。试用预发行版时，选择标有 **Pre-release** 的版本及其 `*-Windows-x64.zip`。源码 ZIP 和 SDK 的 `.whl` 文件分别供查阅源码和开发插件使用。 [下载页面](https://github.com/IdealNightOcean/YHModsManager/releases)
+2. 在资源管理器中右击 ZIP，选择「全部解压缩」，解压到自己可写的独立文件夹。程序的设置、模组方案和插件都存放在这个目录。
+3. 双击解压出来的 `YHModsManager.exe`。预发行版的文件名为 `YHModsManager-preview.exe`。便携版已包含运行所需的组件，无需另外安装 Python、pip 或 SDK。
 
 ## 首次使用
 
-1. **安装游戏插件** - 程序启动后会提示安装游戏插件，选择你要管理的游戏对应的插件
-2. **设置路径** - 指定游戏安装目录和 Mod 目录（程序会尝试自动检测）
-3. **扫描 Mod** - 程序自动扫描可用 Mod
-4. **开始管理** - 启用、排序、管理你的 Mod
+1. 从菜单栏显示当前游戏名称的菜单选择要管理的游戏。随包提供的游戏插件在启动时自动加载。
+2. 程序会尝试自动检测游戏路径。需要手动指定时，打开「游戏设置」，确认游戏安装目录和模组目录。设置完成后，程序会扫描模组。
+
+如果列表里没有你的游戏，可以在「设置 → 插件管理」选择「安装插件…」，打开相应的 `.vpkg` 文件，再重启程序完成验证。2.0 及其预发行版需要 SDK 2 插件。
 
 ![插件安装](docs/images/插件安装.gif)
+
+## 从 1.1.1 升级到 2.0
+
+先备份旧版的 `config`、`game_data`、`plugins`，再把 2.0 的 ZIP 解压到新目录。1.1.1 的模组方案需要在新版重新建立。旧版标签和备注可能因模组标识变化而无法匹配。试用新版写入游戏配置前，请备份游戏自身的模组列表，方便回退时恢复。
+
+2.0.0 和预发行版都通过发布页手动下载。不同版本的首次使用和回退步骤见各自 ZIP 内的说明。
 
 ---
 
@@ -329,7 +338,8 @@ YHModsManager/
 
 ## 相关文档
 
-- [插件开发指南](docs/PLUGIN_DEVELOPMENT.md) - 插件开发教程
+- [插件开发指南](docs/插件开发指南.md)
+- 从源码运行测试和构建发布包见 [贡献指南](CONTRIBUTING.md)
 
 ---
 

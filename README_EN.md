@@ -2,11 +2,13 @@
 
 **Game-Agnostic · Plugin-Driven**
 
-[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#许可证) [![Python](https://img.shields.io/badge/Python-3.12+-green.svg)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE) [![No Commercial Use](https://img.shields.io/badge/Commercial-Forbidden-red.svg)](#license)
 
-[![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/IdealNightOcean/YHModsManager/total?logo=github&label=Downloads&color=limeGreen%20&link=https%3A%2F%2Fgithub.com%2FIdealNightOcean%2FYHModsManager%2Freleases%2Flatest)](https://github.com/IdealNightOcean/YHModsManager/releases/latest)
+[![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/IdealNightOcean/YHModsManager/total?logo=github&label=Downloads&color=limeGreen%20&link=https%3A%2F%2Fgithub.com%2FIdealNightOcean%2FYHModsManager%2Freleases)](https://github.com/IdealNightOcean/YHModsManager/releases)
 
 [中文文档](README.md)
+
+[Download and run on Windows](#quick-start) · The portable build bundles Python and its runtime dependencies.
 
 <div align="center">
 
@@ -182,7 +184,7 @@ Supports multiple games through game plugins:
 
 | Feature | Description |
 |---------|-------------|
-| Multiple Themes | Default theme, dark theme, etc. |
+| Multiple Themes | Light, dark, and green themes. Green explicitly extends light; dark remains independent. |
 | Multiple Languages | Chinese, English, etc. |
 | Font Adjustment | Adjust interface font size |
 
@@ -193,6 +195,8 @@ Supports multiple games through game plugins:
 # Plugin System
 
 The plugin system is the core feature of this tool.
+
+`.vpkg` plugins contain Python code that runs at startup with the same permissions as the application. The application currently does not verify plugin signatures or publisher identity. Obtain plugins only from trusted sources and check the publisher and package contents before placing them in the `plugins` directory.
 
 ## Architecture Design
 
@@ -284,21 +288,26 @@ class MyPlugin(FeaturePlugin):
 
 # Quick Start
 
-The program is packaged as a standalone executable for one-click operation, no Python environment configuration needed.
+## Running the portable build on Windows
 
-## Running the Program
-
-1. Download the executable for your platform
-2. Double-click to run
+1. Download the Windows application ZIP from the release's **Assets**. To try a preview, choose a release marked **Pre-release** and download its `*-Windows-x64.zip` file. The source ZIP is for reading the code, and the `.whl` SDK is for developing plugins. [Downloads](https://github.com/IdealNightOcean/YHModsManager/releases)
+2. In File Explorer, right-click the ZIP and choose **Extract All**. Extract it to a separate folder you can write to. The app keeps its settings, mod profiles, and plugins in that folder.
+3. Double-click the extracted `YHModsManager.exe`. For a preview, the executable is named `YHModsManager-preview.exe`. The portable build runs without a separate Python, pip, or SDK installation.
 
 ## First Time Use
 
-1. **Install Game Plugin** - After the program starts, it will prompt you to install game plugins; select the plugin for the game you want to manage
-2. **Set Paths** - Specify the game installation directory and Mod directory (the program will attempt auto-detection)
-3. **Scan Mods** - The program automatically scans available Mods
-4. **Start Managing** - Enable, sort, and manage your Mods
+1. Open the menu named after the current game and choose the game to manage. The app loads any bundled game plugins at startup.
+2. The app tries to detect game paths automatically. Open **Game Settings** to set the installation and mod folders manually if needed. The app scans for mods after setup.
+
+If your game is missing from the list, use **Settings → Plugin Management → Install Plugin…**, choose the appropriate `.vpkg` file, and restart the app to complete verification. Version 2.0 and its previews require SDK 2 plugins.
 
 ![Plugin Installation](docs/images/插件安装.gif)
+
+## Upgrading from 1.1.1 to 2.0
+
+Back up the old `config`, `game_data`, and `plugins` folders, then extract the 2.0 ZIP to a new folder. Recreate 1.1.1 mod profiles in the new app. Old mod tags and notes may no longer match their mods because the identifiers changed. Back up the game's own mod list before applying changes from 2.0 so you can restore it if needed.
+
+Download 2.0.0 and previews manually from the releases page. Each ZIP contains instructions for first launch and how to return to the old version.
 
 ---
 
@@ -331,7 +340,8 @@ The project adopts a layered architecture:
 
 ## Related Documentation
 
-- [Plugin Development Guide](docs/PLUGIN_DEVELOPMENT.md) - Plugin development tutorial
+- [Plugin Development Guide](docs/PLUGIN_DEVELOPMENT.md)
+- Local testing and release builds are described in the [Contributing Guide](CONTRIBUTING_EN.md)
 
 ---
 

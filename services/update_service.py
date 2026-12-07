@@ -3,19 +3,54 @@
 负责从静态托管检测更新、下载更新、安全安装更新
 """
 
-import hashlib
+
 import json
+import hashlib
+import hmac
 import logging
+import ntpath
 import os
+import re
 import shutil
+import tempfile
+import time
+import urllib.parse
+import urllib.request
 import zipfile
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Callable, List, Optional, Tuple
 
-from utils.file_utils import get_app_data_dir, get_resource_path
+from utils.app_info import get_app_info
+from utils.file_utils import FileUtils, get_app_data_dir
 from yh_mods_manager_sdk.enum_types import Platform
 
 logger = logging.getLogger(__name__)
+
+
+class _NoUpdateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def _valid_update_url(url: str, channel: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        address = urllib.parse.urlsplit(url)
+        if channel == "dev":
+            return (address.scheme == "http" and address.hostname == "127.0.0.1"
+                    and address.port is not None and address.username is None)
+        return channel == "stable" and address.scheme == "https" and bool(address.hostname)
+    except ValueError:
+        return False
+
+
+def _open_update_url(request, channel: str, *, timeout: int):
+    if channel == "dev":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUpdateRedirect())
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 @dataclass
@@ -27,6 +62,9 @@ class UpdateInfo:
     file_size: int
     file_name: str
     sha256: str = ""
+    breaking_change: bool = False
+    release_url: str = ""
+    channel: str = "stable"
 
 
 @dataclass
@@ -37,194 +75,177 @@ class ChangelogEntry:
 
 
 class UpdateService:
-
-    def __init__(self):
-        self._app_info_data = None
-        self._check_cache: Optional[Tuple[float, bool, Optional[UpdateInfo]]] = None
-        self._remote_data_cache: Optional[Tuple[float, dict]] = None
-
-    @property
-    def CHECK_CACHE_DURATION(self) -> int:
-        from ui.styles import get_ui_constant
-        return get_ui_constant('debounce', 'update_check_cache_duration', 600)
-
-    def _load_app_info(self) -> dict:
-        if self._app_info_data:
-            return self._app_info_data
-
-        resource_path = get_resource_path("config/app_info.json")
-        if os.path.exists(resource_path):
-            try:
-                with open(resource_path, "r", encoding="utf-8") as f:
-                    self._app_info_data = json.load(f)
-                    return self._app_info_data
-            except Exception as e:
-                logger.error(f"Failed to load app info from resource: {e}")
-
-        return self._get_default_app_info()
+    _DOWNLOAD_DIR = ".update_temp"
+    _STAGED_PREFIX = ".yhmm-update-"
+    _STAGED_SUFFIX = ".exe.part"
 
     @staticmethod
-    def _get_default_app_info() -> dict:
-        return {
-            "current_version": "1.0.0",
-            "version_check_url": "https://idealnightocean.github.io/YHModsManager/version.json",
-            "github_repo": "IdealNightOcean/YHModsManager",
-            "license": "AGPL v3",
-            "author": "NightOcean"
-        }
+    def _valid_sha256(value: str) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+    @staticmethod
+    def _valid_download_name(value: str) -> bool:
+        return (isinstance(value, str) and bool(value) and value not in (".", "..")
+                and ntpath.basename(value) == value and "/" not in value and "\\" not in value)
+
+    @staticmethod
+    def _file_matches_sha256(path: str, expected: str) -> bool:
+        if not UpdateService._valid_sha256(expected):
+            return False
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return hmac.compare_digest(digest.hexdigest(), expected.lower())
+
+    def __init__(self, *, app_info=None, cache_duration: int | None = None):
+        self._app_info = app_info if app_info is not None else get_app_info()
+        self._channel = self._app_info.get("update_channel", "stable")
+        self._cache_duration = (cache_duration if cache_duration is not None
+                                else self._app_info.get("update_check_cache_seconds", 600))
+        self._remote_data_cache: Optional[Tuple[float, dict]] = None
 
     def get_current_version(self) -> str:
-        data = self._load_app_info()
-        return data.get("current_version", "1.0.0")
+        return self._app_info["current_version"]
 
     def get_version_check_url(self) -> str:
-        data = self._load_app_info()
-        return data.get("version_check_url", "https://idealnightocean.github.io/YHModsManager/version.json")
+        if self._channel == "preview":
+            return ""
+        key = "dev_version_check_url" if self._channel == "dev" else "version_check_url"
+        return self._app_info.get(key, "")
 
     def get_github_repo(self) -> str:
-        data = self._load_app_info()
-        return data.get("github_repo", "IdealNightOcean/YHModsManager")
+        return self._app_info["github_repo"]
 
     def get_license(self) -> str:
-        data = self._load_app_info()
-        return data.get("license", "AGPL v3")
+        return self._app_info["license"]
 
     def get_author(self) -> str:
-        data = self._load_app_info()
-        return data.get("author", "NightOcean")
+        return self._app_info["author"]
 
-    def _fetch_remote_version_info(self, use_cache: bool = True) -> Optional[dict]:
-        import time
-        import urllib.request
-        import urllib.error
-
+    def _fetch_remote_version_info(self, use_cache: bool = True, *, raise_on_error: bool = False) -> Optional[dict]:
         if use_cache and self._remote_data_cache:
             cache_time, cached_data = self._remote_data_cache
-            if time.time() - cache_time < self.CHECK_CACHE_DURATION:
+            if time.monotonic() - cache_time < self._cache_duration:
                 return cached_data
 
         check_url = self.get_version_check_url()
-        if not check_url:
+        if self._channel == "preview":
             return None
-
         try:
+            if not _valid_update_url(check_url, self._channel):
+                raise ValueError("Invalid update manifest URL")
             req = urllib.request.Request(check_url)
             req.add_header("User-Agent", "YHModsManager-Version-Checker")
             req.add_header("Cache-Control", "no-cache")
 
-            with urllib.request.urlopen(req, timeout=10) as response:
+            with _open_update_url(req, self._channel, timeout=10) as response:
                 data = json.loads(response.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Update manifest must be a JSON object")
+            if data.get("channel") != self._channel:
+                raise ValueError("Update manifest belongs to another channel")
 
-            self._remote_data_cache = (time.time(), data)
+            self._remote_data_cache = (time.monotonic(), data)
             return data
 
         except Exception as e:
+            if raise_on_error:
+                raise
             logger.error(f"Failed to fetch remote version info: {e}")
             return None
 
     def get_changelog_entries(self, limit: int = 5) -> List[ChangelogEntry]:
         remote_data = self._fetch_remote_version_info()
-        if remote_data:
-            entries = []
-            for item in remote_data.get("changelog", [])[:limit]:
-                entries.append(ChangelogEntry(
-                    version=item.get("version", ""),
-                    date=item.get("date", ""),
-                    changes=item.get("changes", [])
-                ))
-            return entries
-        return []
+        changelog = remote_data.get("changelog") if remote_data else None
+        if not isinstance(changelog, list):
+            return []
+        entries = []
+        for item in changelog:
+            if not isinstance(item, dict):
+                continue
+            version, date, changes = item.get("version", ""), item.get("date", ""), item.get("changes", [])
+            if isinstance(version, str) and isinstance(date, str) and isinstance(changes, list):
+                entries.append(ChangelogEntry(version, date, [change for change in changes if isinstance(change, str)]))
+        return entries[:limit]
 
-    def get_latest_changelog_entry(self) -> Optional[ChangelogEntry]:
-        entries = self.get_changelog_entries(limit=1)
-        return entries[0] if entries else None
-
-    def get_changelog_url(self) -> Optional[str]:
-        remote_data = self._fetch_remote_version_info()
-        if remote_data:
-            return remote_data.get("changelog_url", "")
-        return None
-
-    def check_for_updates(self, force: bool = False) -> Tuple[bool, Optional[UpdateInfo]]:
-        import time
-        import urllib.request
-        import urllib.error
-
-        if not force and self._check_cache:
-            cache_time, cached_has_update, cached_info = self._check_cache
-            if time.time() - cache_time < self.CHECK_CACHE_DURATION:
-                logger.debug("Returning cached update check result")
-                return cached_has_update, cached_info
-
-        check_url = self.get_version_check_url()
-        if not check_url:
-            logger.warning("Version check URL not configured")
+    def check_for_updates(self, force: bool = False, *, raise_on_error: bool = False) -> Tuple[bool, Optional[UpdateInfo]]:
+        data = self._fetch_remote_version_info(use_cache=not force, raise_on_error=raise_on_error)
+        if data is None:
             return False, None
 
         try:
-            req = urllib.request.Request(check_url)
-            req.add_header("User-Agent", "YHModsManager-Update-Checker")
-            req.add_header("Cache-Control", "no-cache")
-
-            with urllib.request.urlopen(req, timeout=10) as response:
-                data = json.loads(response.read().decode("utf-8"))
-
-            self._remote_data_cache = (time.time(), data)
-
             latest_version = data.get("latest_version", "")
             current_version = self.get_current_version()
 
             if self._compare_versions(latest_version, current_version) > 0:
+                breaking_change = self._is_breaking_update(data, current_version, latest_version)
                 current_platform = Platform.current().value
                 platforms = data.get("platforms", {})
-                platform_info = platforms.get(current_platform, {})
+                platform_info = platforms.get(current_platform) if isinstance(platforms, dict) else None
+                if not isinstance(platform_info, dict):
+                    platform_info = {}
 
                 download_url = platform_info.get("download_url", "")
-                if download_url:
-                    update_info = UpdateInfo(
-                        version=latest_version,
-                        release_date=data.get("release_date", ""),
-                        release_notes=data.get("release_notes", ""),
-                        download_url=download_url,
-                        file_size=platform_info.get("file_size", 0),
-                        file_name=platform_info.get("file_name", ""),
-                        sha256=platform_info.get("sha256", "")
-                    )
-                    self._check_cache = (time.time(), True, update_info)
-                    return True, update_info
-                else:
-                    logger.warning(f"No download available for platform: {current_platform}")
+                checksum = platform_info.get("sha256", "")
+                filename = platform_info.get("file_name", "")
+                file_size = platform_info.get("file_size", 0)
+                if not breaking_change:
+                    if not download_url:
+                        logger.warning("No download available for platform: %s", current_platform)
+                        return False, None
+                    if (not self._valid_sha256(checksum)
+                            or not self._valid_download_name(filename)
+                            or not _valid_update_url(download_url, self._channel)
+                            or type(file_size) is not int or file_size < 0):
+                        raise ValueError("Update manifest has invalid download information")
 
-            self._check_cache = (time.time(), False, None)
+                release_url = (urllib.parse.urljoin(self.get_version_check_url(), ".")
+                               if self._channel == "dev" else f"https://github.com/{self.get_github_repo()}/releases")
+                return True, UpdateInfo(
+                    version=latest_version,
+                    release_date=data.get("release_date", ""),
+                    release_notes=data.get("release_notes", ""),
+                    download_url=download_url,
+                    file_size=file_size,
+                    file_name=filename,
+                    sha256=checksum,
+                    breaking_change=breaking_change,
+                    release_url=release_url,
+                    channel=self._channel,
+                )
+
             return False, None
 
-        except urllib.error.HTTPError as e:
-            logger.error(f"HTTP error checking for updates: {e.code}")
-            return False, None
-        except urllib.error.URLError as e:
-            logger.error(f"URL error checking for updates: {e.reason}")
-            return False, None
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON response: {e}")
-            return False, None
-        except Exception as e:
+        except (AttributeError, TypeError, ValueError) as e:
+            if raise_on_error:
+                raise
             logger.error(f"Error checking for updates: {e}")
             return False, None
 
-    @staticmethod
-    def _compare_versions(v1: str, v2: str) -> int:
-        def parse_version(v):
-            parts = v.split(".")
-            result = []
-            for part in parts:
-                try:
-                    result.append(int(part))
-                except ValueError:
-                    result.append(0)
-            return result
+    def _is_breaking_update(self, data: dict, current: str, latest: str) -> bool:
+        if self._version_parts(latest)[0] > self._version_parts(current)[0] or data.get("breaking_change") is True:
+            return True
+        changelog = data.get("changelog", [])
+        if not isinstance(changelog, list):
+            return False
+        for entry in changelog:
+            if isinstance(entry, dict) and entry.get("breaking_change") is True:
+                version = entry.get("version")
+                if (isinstance(version, str) and self._compare_versions(version, current) > 0
+                        and self._compare_versions(version, latest) <= 0):
+                    return True
+        return False
 
-        parts1 = parse_version(v1)
-        parts2 = parse_version(v2)
+    @staticmethod
+    def _version_parts(value: str) -> List[int]:
+        match = re.fullmatch(r"[vV]?([0-9]+(?:\.[0-9]+)*)", value.strip())
+        return [int(part) for part in match[1].split(".")] if match else [0]
+
+    @classmethod
+    def _compare_versions(cls, v1: str, v2: str) -> int:
+        parts1 = cls._version_parts(v1)
+        parts2 = cls._version_parts(v2)
 
         max_len = max(len(parts1), len(parts2))
         parts1.extend([0] * (max_len - len(parts1)))
@@ -240,147 +261,146 @@ class UpdateService:
     @staticmethod
     def download_update(
             update_info: UpdateInfo,
-            progress_callback: Callable[[int, int], None] = None
+            progress_callback: Callable[[int, int], None] = None,
+            *,
+            cancelled: Callable[[], bool] | None = None,
     ) -> Optional[str]:
-        import urllib.request
+        if cancelled and cancelled():
+            return None
+        if update_info.breaking_change:
+            logger.info("Breaking updates require manual installation")
+            return None
+        if (not UpdateService._valid_sha256(update_info.sha256)
+                or not UpdateService._valid_download_name(update_info.file_name)
+                or not _valid_update_url(update_info.download_url, update_info.channel)):
+            logger.error("Invalid update metadata")
+            return None
 
         app_dir = get_app_data_dir()
-        update_temp_dir = os.path.join(app_dir, ".update_temp")
-        os.makedirs(update_temp_dir, exist_ok=True)
+        update_temp_dir = os.path.join(app_dir, UpdateService._DOWNLOAD_DIR)
         download_path = os.path.join(update_temp_dir, update_info.file_name)
+        partial_path = None
 
         try:
+            if not FileUtils.is_unredirected(Path(update_temp_dir)):
+                raise OSError("Update cache directory is redirected")
+            os.makedirs(update_temp_dir, exist_ok=True)
             req = urllib.request.Request(update_info.download_url)
             req.add_header("User-Agent", "YHModsManager-Update-Downloader")
 
-            with urllib.request.urlopen(req, timeout=60) as response:
+            with _open_update_url(req, update_info.channel, timeout=60) as response:
+                if not _valid_update_url(response.geturl(), update_info.channel):
+                    raise ValueError("Update download redirected outside its channel")
                 total_size = int(response.headers.get("Content-Length", update_info.file_size))
                 downloaded = 0
                 chunk_size = 8192
+                digest = hashlib.sha256()
 
-                with open(download_path, "wb") as f:
-                    while True:
+                with tempfile.NamedTemporaryFile(mode="wb", dir=update_temp_dir, prefix="download_",
+                                                 suffix=".part", delete=False) as f:
+                    partial_path = f.name
+                    while not (cancelled and cancelled()):
                         chunk = response.read(chunk_size)
-                        if not chunk:
+                        if not chunk or (cancelled and cancelled()):
                             break
                         f.write(chunk)
+                        digest.update(chunk)
                         downloaded += len(chunk)
                         if progress_callback:
                             progress_callback(downloaded, total_size)
 
+            if cancelled and cancelled():
+                return None
+            if not hmac.compare_digest(digest.hexdigest(), update_info.sha256.lower()):
+                raise ValueError("Update SHA-256 mismatch")
+            os.replace(partial_path, download_path)
+            partial_path = None
             return download_path
 
         except Exception as e:
             logger.error(f"Failed to download update: {e}")
-            if os.path.exists(update_temp_dir):
-                shutil.rmtree(update_temp_dir)
             return None
+        finally:
+            if partial_path:
+                try:
+                    os.remove(partial_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("Could not remove partial update download %s", partial_path, exc_info=True)
 
-    @staticmethod
-    def verify_file_integrity(file_path: str, expected_sha256: str) -> bool:
-        """Verify file integrity using SHA256 hash"""
-        if not expected_sha256:
-            logger.warning("No SHA256 hash provided, skipping integrity check")
-            return True
-
-        if not os.path.exists(file_path):
-            return False
-
-        try:
-            sha256_hash = hashlib.sha256()
-            with open(file_path, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
-                    sha256_hash.update(chunk)
-            actual_hash = sha256_hash.hexdigest()
-            if actual_hash.lower() != expected_sha256.lower():
-                logger.error(f"SHA256 mismatch: expected {expected_sha256}, got {actual_hash}")
-                return False
-            logger.info("Update package integrity verified (SHA256)")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to verify file integrity: {e}")
-            return False
 
     def install_update(self, download_path: str, expected_sha256: str = "") -> Tuple[bool, str]:
         if not os.path.exists(download_path):
             return False, "Download file not found"
-
-        if expected_sha256 and not self.verify_file_integrity(download_path, expected_sha256):
-            return False, "Integrity check failed: SHA256 mismatch"
-
-        app_dir = get_app_data_dir()
-        extract_dir = os.path.join(app_dir, ".update_extract")
-
         try:
-            if os.path.exists(extract_dir):
-                shutil.rmtree(extract_dir)
-            os.makedirs(extract_dir)
+            matches = self._file_matches_sha256(download_path, expected_sha256)
+        except OSError as e:
+            return False, f"Cannot read update package: {e}"
+        if not matches:
+            return False, "Update SHA-256 missing or mismatch"
 
-            with zipfile.ZipFile(download_path, "r") as zip_ref:
-                zip_ref.extractall(extract_dir)
+        platform_obj = Platform.current()
+        if not platform_obj.is_windows():
+            return False, "update_platform_unsupported"
 
-            items = os.listdir(extract_dir)
-            if len(items) == 1 and os.path.isdir(os.path.join(extract_dir, items[0])):
-                source_dir = os.path.join(extract_dir, items[0])
-            else:
-                source_dir = extract_dir
-
-            new_exe = self._find_executable_in_dir(source_dir)
-            if not new_exe:
-                return False, "No executable found in update package"
-
+        staged = None
+        try:
+            app_dir = Path(get_app_data_dir()).resolve()
             current_exe = self._get_current_exe_path()
             if not current_exe:
                 return False, "Cannot determine current executable path"
+            current = Path(os.path.abspath(current_exe))
+            if current.parent != app_dir or not FileUtils.is_unredirected(current) or not current.is_file():
+                return False, "Update target is not a local installed executable"
 
-            return self._prepare_update_for_platform(new_exe, current_exe, app_dir, extract_dir, download_path)
+            with zipfile.ZipFile(download_path) as archive:
+                executables = [
+                    entry for entry in archive.infolist()
+                    if not entry.is_dir() and PurePosixPath(entry.filename).suffix.casefold() == ".exe"
+                ]
+                matches = [entry for entry in executables
+                           if PurePosixPath(entry.filename).name.casefold() == current.name.casefold()]
+                candidates = matches or executables
+                if len(candidates) != 1:
+                    return False, "Update package must identify exactly one executable"
+                with archive.open(candidates[0]) as source, tempfile.NamedTemporaryFile(
+                    dir=app_dir, prefix=self._STAGED_PREFIX, suffix=self._STAGED_SUFFIX, delete=False,
+                ) as destination:
+                    staged = Path(destination.name)
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+
+            if not self._is_windows_executable(staged):
+                return False, "The update does not contain a valid Windows executable"
+            self._create_windows_update_script(staged, current, app_dir, Path(download_path))
+            staged = None
+            return True, "Update prepared. Restart required."
 
         except Exception as e:
             logger.error(f"Failed to prepare update: {e}")
             return False, str(e)
+        finally:
+            if staged is not None:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove incomplete staged update %s", staged, exc_info=True)
 
     @staticmethod
-    def _find_executable_in_dir(source_dir: str) -> Optional[str]:
-        platform_obj = Platform.current()
+    def _is_windows_executable(path: Path) -> bool:
+        import ctypes
+        from ctypes import wintypes
 
-        for item in os.listdir(source_dir):
-            item_path = os.path.join(source_dir, item)
-            if platform_obj.is_windows():
-                if item.endswith(".exe") and os.path.isfile(item_path):
-                    return item_path
-            elif platform_obj.is_macos():
-                if item.endswith(".app") or (os.path.isfile(item_path) and os.access(item_path, os.X_OK)):
-                    return item_path
-            else:
-                if os.path.isfile(item_path) and os.access(item_path, os.X_OK):
-                    return item_path
-        return None
-
-    def _prepare_update_for_platform(self, new_exe: str, current_exe: str, app_dir: str, extract_dir: str, download_path: str) -> Tuple[bool, str]:
-        platform_obj = Platform.current()
-
-        if platform_obj.is_windows():
-            return self._prepare_windows_update(new_exe, current_exe, app_dir, extract_dir, download_path)
-        elif platform_obj.is_macos():
-            return self._prepare_macos_update()
-        else:
-            return self._prepare_linux_update()
-
-    def _prepare_windows_update(self, new_exe: str, current_exe: str, app_dir: str, extract_dir: str, download_path: str) -> Tuple[bool, str]:
-        try:
-            self._create_windows_update_script(new_exe, current_exe, app_dir, extract_dir, download_path)
-            return True, "Update prepared. Restart required."
-        except Exception as e:
-            logger.error(f"Failed to create update script: {e}")
-            return False, str(e)
-
-    @staticmethod
-    def _prepare_macos_update() -> Tuple[bool, str]:
-        return False, "macOS update not yet implemented"
-
-    @staticmethod
-    def _prepare_linux_update() -> Tuple[bool, str]:
-        return False, "Linux update not yet implemented"
+        if os.name != "nt":
+            return False
+        check = ctypes.WinDLL("kernel32", use_last_error=True).GetBinaryTypeW
+        check.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
+        check.restype = wintypes.BOOL
+        binary_type = wintypes.DWORD()
+        # Win32 and Win64 application types. DOS, DLLs, and invalid files cannot replace the manager.
+        return bool(check(str(path), ctypes.byref(binary_type))) and binary_type.value in (0, 6)
 
     @staticmethod
     def _get_current_exe_path() -> Optional[str]:
@@ -390,11 +410,36 @@ class UpdateService:
         return None
 
     @staticmethod
-    def _create_windows_update_script(new_exe: str, current_exe: str, app_dir: str, extract_dir: str, download_path: str) -> str:
-        update_temp_dir = os.path.dirname(download_path)
-        marker_file = os.path.join(app_dir, ".update_complete")
+    def _escape_batch_path(path: str) -> str:
+        """转义批处理文件中的路径特殊字符
+
+        将 % 转义为 %%，防止批处理将其解释为变量。
+        路径已用双引号包裹，无需额外处理 &, |, <, > 等字符。
+        """
+        return path.replace("%", "%%")
+
+    @staticmethod
+    def _create_windows_update_script(staged: Path, current: Path, app_dir: Path, download_path: Path) -> str:
+        marker = app_dir / ".update_complete"
+        helper = app_dir / "update_helper.bat"
+        backup = current.with_name(current.name + ".bak")
+        for path in (marker, helper, backup):
+            if FileUtils.is_link(path) or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
+                raise OSError(f"Update path is occupied by a directory or link: {path.name}")
+
+        escaped_current_exe = UpdateService._escape_batch_path(str(current))
+        escaped_marker = UpdateService._escape_batch_path(str(marker))
+        staged_exe = UpdateService._escape_batch_path(str(staged))
+        staged_marker = f"{staged_exe}.status"
+        package = Path(os.path.abspath(download_path))
+        cache_dir = app_dir / UpdateService._DOWNLOAD_DIR
+        download_cleanup = ""
+        if package.parent == cache_dir and FileUtils.is_unredirected(cache_dir) and not FileUtils.is_link(package):
+            escaped_package = UpdateService._escape_batch_path(str(package))
+            download_cleanup = f'if not exist "{escaped_package}\\*" del /f /q "{escaped_package}" 2>nul\n'
 
         bat_content = f'''@echo off
+setlocal DisableDelayedExpansion
 chcp 65001 >nul 2>&1
 title Updating
 
@@ -404,28 +449,59 @@ echo ========================================
 echo.
 
 echo [1/2] Replacing executable...
-if exist "{current_exe}.bak" del /f /q "{current_exe}.bak" 2>nul
-if exist "{current_exe}" move /y "{current_exe}" "{current_exe}.bak" >nul 2>&1
-copy /y "{new_exe}" "{current_exe}" >nul 2>&1
+if not exist "{escaped_current_exe}" goto recover
+if exist "{escaped_current_exe}\\*" goto failed
+if not exist "{staged_exe}" goto failed
+if exist "{staged_exe}\\*" goto failed
+if exist "{escaped_current_exe}.bak\\*" goto failed
+if exist "{escaped_current_exe}.bak" del /f /q "{escaped_current_exe}.bak" 2>nul
+if exist "{escaped_current_exe}.bak" goto failed
+move /y "{escaped_current_exe}" "{escaped_current_exe}.bak" >nul 2>&1
+if errorlevel 1 goto failed
+move /y "{staged_exe}" "{escaped_current_exe}" >nul 2>&1
+if errorlevel 1 goto rollback
+if not exist "{escaped_current_exe}" goto rollback
 
-rd /s /q "{extract_dir}" 2>nul
-rd /s /q "{update_temp_dir}" 2>nul
-del /f /q "{current_exe}.bak" 2>nul
-
-echo completed > "{marker_file}"
+{download_cleanup}set "update_status=completed"
 
 echo.
 echo ========================================
 echo           Update complete!
 echo ========================================
 
+goto report
+
+:rollback
+if exist "{escaped_current_exe}\\*" goto failed
+move /y "{escaped_current_exe}.bak" "{escaped_current_exe}" >nul 2>&1
+goto failed
+:recover
+if exist "{escaped_current_exe}.bak\\*" goto failed
+if exist "{escaped_current_exe}.bak" move /y "{escaped_current_exe}.bak" "{escaped_current_exe}" >nul 2>&1
+:failed
+if not exist "{staged_exe}\\*" del /f /q "{staged_exe}" 2>nul
+set "update_status=failed"
+echo Update failed.
+:report
+if exist "{escaped_marker}\\*" goto finish
+echo %update_status% > "{staged_marker}"
+move /y "{staged_marker}" "{escaped_marker}" >nul 2>&1
+:finish
+if not exist "{escaped_current_exe}" exit /b 1
 (goto) 2>nul & del /f /q "%~f0"
 '''
-        bat_path = os.path.join(app_dir, "update_helper.bat")
-        with open(bat_path, "w", encoding="utf-8") as f:
-            f.write(bat_content)
-
-        return bat_path
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=app_dir, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(bat_content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(helper)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return str(helper)
 
     @staticmethod
     def execute_update_restart():
@@ -436,46 +512,31 @@ echo ========================================
 
         if platform_obj.is_windows():
             bat_path = os.path.join(app_dir, "update_helper.bat")
-            
-            if os.path.exists(bat_path):
-                subprocess.Popen(
-                    ["cmd", "/c", bat_path],
-                    creationflags=subprocess.CREATE_NEW_CONSOLE
-                )
+            if os.path.isfile(bat_path) and FileUtils.is_unredirected(Path(bat_path)):
+                try:
+                    subprocess.Popen(
+                        ["cmd", "/d", "/c", bat_path],
+                        creationflags=subprocess.CREATE_NEW_CONSOLE
+                    )
+                    return True
+                except OSError as e:
+                    logger.error(f"Failed to start update helper: {e}")
+        return False
 
     @staticmethod
-    def check_update_complete_marker() -> bool:
+    def consume_update_marker() -> Optional[str]:
         app_dir = get_app_data_dir()
         marker_file = os.path.join(app_dir, ".update_complete")
 
-        if os.path.exists(marker_file):
+        if os.path.isfile(marker_file) and FileUtils.is_unredirected(Path(marker_file)):
             try:
                 with open(marker_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
                 os.remove(marker_file)
-                return content == "completed"
+                return content
             except Exception as e:
                 logger.error(f"Failed to read update complete marker: {e}")
-        return False
-
-    @staticmethod
-    def get_update_complete_marker_path() -> str:
-        app_dir = get_app_data_dir()
-        return os.path.join(app_dir, ".update_complete")
-
-    @staticmethod
-    def cleanup_temp_files():
-        app_dir = get_app_data_dir()
-        temp_dirs = [".update_backup", ".update_extract"]
-
-        for dir_name in temp_dirs:
-            dir_path = os.path.join(app_dir, dir_name)
-            if os.path.exists(dir_path):
-                try:
-                    shutil.rmtree(dir_path)
-                except Exception as e:
-                    logger.warning(f"Failed to cleanup {dir_name}: {e}")
-
+        return None
 
 _update_service: Optional[UpdateService] = None
 

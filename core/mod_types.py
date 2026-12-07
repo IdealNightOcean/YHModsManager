@@ -5,7 +5,7 @@ Mod模块类型定义
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Literal
 
 
 @dataclass
@@ -18,14 +18,30 @@ class ModOperationResult:
     message: str = ""
     affected_mods: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    change: 'ModStateChange | None' = None
 
 
-@dataclass
-class ValidationResult:
-    """验证结果
-    
-    用于表示加载顺序验证等操作的结果
-    """
-    is_valid: bool
-    errors: List[str] = field(default_factory=list)
-    warning_count: int = 0
+@dataclass(frozen=True)
+class ModStateChange:
+    revision: int
+    enabled: tuple[str, ...]
+    disabled: tuple[str, ...]
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+    enabled_order: tuple[str, ...]
+    disabled_order: tuple[str, ...]
+    enabled_order_changed: bool
+    disabled_order_changed: bool
+    catalog_refreshed: bool
+
+    @property
+    def order_changed(self) -> bool:
+        return self.enabled_order_changed or self.disabled_order_changed
+
+
+@dataclass(frozen=True)
+class LoadOrderViolation:
+    mod_id: str
+    mod_name: str
+    target_original_id: str
+    relation: Literal["before", "after"]

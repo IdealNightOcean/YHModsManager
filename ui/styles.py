@@ -1,11 +1,4 @@
-"""
-样式模块 - 从QSS文件加载样式
-支持主题相关的样式变量替换
-
-优化说明：
-- 添加缓存刷新机制，支持配置热更新
-- 统一样式刷新方法，减少重复代码
-"""
+"""加载 QSS 样式并替换主题变量。"""
 
 import logging
 import os
@@ -48,11 +41,12 @@ def _load_font_size_offsets() -> Dict[FontSize, int]:
         return _font_size_offsets_cache
 
     font_sizes_config = _load_ui_constants().get("font_sizes", {})
-    if font_sizes_config:
+    if isinstance(font_sizes_config, dict) and font_sizes_config:
         _font_size_offsets_cache = {}
         for key, value in font_sizes_config.items():
             try:
-                _font_size_offsets_cache[FontSize(key)] = value
+                if type(value) is int:
+                    _font_size_offsets_cache[FontSize(key)] = value
             except ValueError:
                 logger.debug(f"Unknown font size key: {key}")
     else:
@@ -67,27 +61,21 @@ def _load_ui_constants() -> Dict:
 
     from core.json_serializer import get_json_manager
     config_dir = get_resource_path("config")
-    json_manager = get_json_manager(config_dir)
+    json_manager = get_json_manager()
     constants_path = os.path.join(config_dir, "ui_constants.json")
-    _constants_cache = json_manager.load_from_file(constants_path, default={})
+    data = json_manager.load_from_file(constants_path, default={})
+    _constants_cache = data if isinstance(data, dict) else {}
     return _constants_cache
 
 
 def get_ui_constant(category: str, key: str, default=None):
-    constants = _load_ui_constants()
-    return constants.get(category, {}).get(key, default)
+    return get_ui_constant_dict(category, {}).get(key, default)
 
 
 def get_ui_constant_dict(category: str, default=None) -> Optional[Dict]:
     constants = _load_ui_constants()
-    return constants.get(category, default)
-
-
-def clear_ui_constants_cache():
-    """清除UI常量缓存，用于配置热更新"""
-    global _constants_cache, _font_size_offsets_cache
-    _constants_cache = None
-    _font_size_offsets_cache = None
+    values = constants.get(category)
+    return values if isinstance(values, dict) else default
 
 
 def _load_qss_file(filename: str) -> str:
@@ -159,22 +147,6 @@ def refresh_widget_style(widget):
     """
     widget.style().unpolish(widget)
     widget.style().polish(widget)
-
-
-def setup_checkbox_icon(checkbox, icon_name: str = 'done', size: int = 14):
-    """为CheckBox设置选中状态的图标
-    
-    Args:
-        checkbox: QCheckBox控件
-        icon_name: 图标名称，默认为'done'
-        size: 图标大小，默认为14
-    """
-    from utils.icons import get_icon
-    from ui.theme_manager import get_color
-
-    icon = get_icon(icon_name, get_color('white'), size)
-    checkbox.setIcon(icon)
-    checkbox.setIconSize(QSize(size, size))
 
 
 def refresh_widgets_style(*widgets):

@@ -1,54 +1,109 @@
+import logging
 import os
-from typing import Optional
+from functools import partial
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QGroupBox, QFileDialog, QMessageBox, QWidget, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView
+    QTableWidgetItem, QHeaderView, QAbstractItemView, QComboBox, QFormLayout
 )
 
-from plugin_system import GamePaths, get_plugin_loader
-from yh_mods_manager_sdk import PlatformUtils, StatusType
+from core.config_manager import ConfigManager
+from core.manager_collection import ManagerCollection
+from plugin_system.plugin_loader import get_plugin_loader
+from yh_mods_manager_sdk import GameAdapter, GamePaths, PlatformUtils, StatusType
 from utils.steam_detector import SteamDetector
 from ..i18n import tr
-from ..styles import refresh_widget_style
+from ..plugin_compatibility import compatibility_details
+from ..styles import refresh_widget_style, get_ui_constant
+from ..theme_manager import get_color
+from yh_mods_manager_sdk.ui_enums import PropertyName
+
+logger = logging.getLogger(__name__)
+
+_PATH_LABELS = {
+    "game_dir_path": ("game_dir_path_title", "game_dir_path", "game_dir_path"),
+    "local_mod_dir_path": ("local_mod_dir_path_title", "local_mod_dir_path_placeholder", "local_mod_dir_path_title"),
+    "workshop_dir_path": ("workshop_dir_path_title", "workshop_dir_path_placeholder", "workshop_dir_path"),
+    "game_config_dir_path": ("game_config_dir_path_title", "game_config_dir_path_placeholder", "game_config_dir_path_title"),
+    "default_save_dir_path": ("default_save_dir_path", "default_save_dir_path_placeholder", "default_save_dir_path_title"),
+}
 
 
 class GameSettingsDialog(QDialog):
-    def __init__(self, current_paths: GamePaths, parent=None, game_adapter=None, config_manager=None):
+    def __init__(self, current_paths: GamePaths, parent=None, *,
+                 game_adapter: GameAdapter, config_manager: ConfigManager, manager_collection: ManagerCollection):
         super().__init__(parent)
-        self.game_dir_paths = current_paths
-        self.result_paths: Optional[GamePaths] = None
-        self._game_adapter = game_adapter or get_plugin_loader().get_current_adapter()
+        self._custom_paths = current_paths.custom_paths.copy()
+        self._result_paths: GamePaths | None = None
+        self._game_adapter = game_adapter
         self._config_manager = config_manager
+        self._game_setting_controls: dict[str, QComboBox] = {}
+        self._path_inputs: dict[str, QLineEdit] = {}
+        self._path_status: dict[str, QLabel] = {}
+        self._path_validators = {
+            "game_dir_path": game_adapter.validate_game_dir_path,
+            "game_config_dir_path": os.path.isdir,
+            "default_save_dir_path": os.path.isdir,
+        }
 
         self.setWindowTitle(tr("game_settings"))
-        self.setMinimumWidth(750)
-        self.setMinimumHeight(850)
+        self.setMinimumWidth(get_ui_constant('game_settings_dialog', 'main_min_width', 700))
+        self.setMinimumHeight(get_ui_constant('game_settings_dialog', 'main_min_height', 850))
 
-        self._init_ui()
-        self._load_current_paths()
+        self._init_ui(current_paths, manager_collection)
+        self._load_custom_paths_to_table()
 
-    def _init_ui(self):
+    def _init_ui(self, current_paths: GamePaths, manager_collection: ManagerCollection):
         layout = QVBoxLayout(self)
 
+        loader = get_plugin_loader()
+        info = loader.get_current_plugin_info()
+        if info is not None and self._game_adapter is loader.get_current_adapter():
+            details = compatibility_details(loader, info)
+            if details:
+                warning_label = QLabel(details)
+                warning_label.setTextFormat(Qt.TextFormat.PlainText)
+                warning_label.setWordWrap(True)
+                warning_label.setStyleSheet(f"color: {get_color('error')};")
+                layout.addWidget(warning_label)
+
         layout.addWidget(self._create_game_name_section())
-
         layout.addWidget(self._create_auto_detect_section())
+        for field in _PATH_LABELS:
+            layout.addWidget(self._create_path_section(field, getattr(current_paths, field)))
 
-        layout.addWidget(self._create_game_dir_path_section())
-
-        layout.addWidget(self._create_local_mods_section())
-
-        layout.addWidget(self._create_workshop_dir_path_section())
-
-        layout.addWidget(self._create_game_config_dir_path_section())
-
-        layout.addWidget(self._create_default_save_dir_path_section())
-
+        self._add_game_setting_choices(layout, manager_collection)
         layout.addWidget(self._create_custom_paths_section(), 1)
 
         layout.addLayout(self._create_button_layout())
+
+    def _add_game_setting_choices(self, layout: QVBoxLayout, manager_collection: ManagerCollection):
+        choices = self._game_adapter.get_game_setting_choices(manager_collection)
+        if not choices:
+            return
+        form = QFormLayout()
+        for choice in choices:
+            combo = QComboBox()
+            for value, text in choice.options:
+                combo.addItem(text, value)
+            value = self._config_manager.get_game_setting(choice.key, choice.default)
+            index = combo.findData(value)
+            combo.setCurrentIndex(index if index >= 0 else combo.findData(choice.default))
+            form.addRow(choice.title, combo)
+            self._game_setting_controls[choice.key] = combo
+        layout.addLayout(form)
+
+    def get_game_setting_updates(self) -> dict[str, str]:
+        values = {
+            key: combo.currentData()
+            for key, combo in self._game_setting_controls.items()
+        }
+        if self.game_name_edit.isModified():
+            values["custom_game_name"] = self.game_name_edit.text().strip()
+        return {key: value for key, value in values.items()
+                if self._config_manager.get_game_setting(key) != value}
 
     def _create_game_name_section(self) -> QWidget:
         group = QGroupBox(tr("game_name"))
@@ -57,14 +112,10 @@ class GameSettingsDialog(QDialog):
         layout.addWidget(QLabel(tr("game_name")))
 
         self.game_name_edit = QLineEdit()
-        self.game_name_edit.setPlaceholderText(tr("game_name_placeholder"))
-
-        default_name = ""
-        if self._game_adapter:
-            game_info = self._game_adapter.get_game_info()
-            if game_info:
-                default_name = game_info.default_name
-        self.game_name_edit.setText(default_name)
+        game_info = self._game_adapter.get_game_info()
+        default_name = game_info.default_name if game_info else ""
+        self.game_name_edit.setPlaceholderText(default_name or tr("game_name_placeholder"))
+        self.game_name_edit.setText(self._config_manager.get_custom_game_name() or default_name)
         layout.addWidget(self.game_name_edit, 1)
 
         reset_btn = QPushButton(tr("reset"))
@@ -74,12 +125,8 @@ class GameSettingsDialog(QDialog):
         return group
 
     def _reset_game_name(self):
-        if self._game_adapter:
-            game_info = self._game_adapter.get_game_info()
-            if game_info:
-                self.game_name_edit.setText(game_info.default_name)
-                return
         self.game_name_edit.clear()
+        self.game_name_edit.setModified(True)
 
     def _create_auto_detect_section(self) -> QWidget:
         group = QGroupBox(tr("auto_detect"))
@@ -95,120 +142,31 @@ class GameSettingsDialog(QDialog):
 
         return group
 
-    def _create_game_dir_path_section(self) -> QWidget:
-        group = QGroupBox(tr("game_dir_path_title"))
+    def _create_path_section(self, field: str, value: str) -> QWidget:
+        title, placeholder, browse_title = _PATH_LABELS[field]
+        group = QGroupBox(tr(title))
         layout = QHBoxLayout(group)
-
         layout.addWidget(QLabel(tr("path")))
 
-        self.game_dir_path_edit = QLineEdit()
-        self.game_dir_path_edit.setPlaceholderText(tr("game_dir_path"))
-        layout.addWidget(self.game_dir_path_edit, 1)
+        edit = self._path_inputs[field] = QLineEdit(value)
+        edit.setPlaceholderText(tr(placeholder))
+        layout.addWidget(edit, 1)
 
         open_btn = QPushButton(tr("open_menu"))
-        open_btn.clicked.connect(self._open_game_dir_path)
+        open_btn.clicked.connect(lambda: self._open_path_with_check(edit.text().strip()))
         layout.addWidget(open_btn)
 
         browse_btn = QPushButton(tr("browse") + "...")
-        browse_btn.clicked.connect(self._browse_game_dir_path)
+        browse_btn.clicked.connect(partial(self._browse_path, field, browse_title))
         layout.addWidget(browse_btn)
 
-        validate_btn = QPushButton(tr("validate"))
-        validate_btn.clicked.connect(self._validate_game_dir_path)
-        layout.addWidget(validate_btn)
+        if field == "game_dir_path":
+            validate_btn = QPushButton(tr("validate"))
+            validate_btn.clicked.connect(partial(self._validate_path, field))
+            layout.addWidget(validate_btn)
 
-        self.game_dir_path_status = QLabel("")
-        layout.addWidget(self.game_dir_path_status)
-
-        return group
-
-    def _create_workshop_dir_path_section(self) -> QWidget:
-        group = QGroupBox(tr("workshop_dir_path_title"))
-        layout = QHBoxLayout(group)
-
-        layout.addWidget(QLabel(tr("path")))
-
-        self.workshop_dir_path_edit = QLineEdit()
-        self.workshop_dir_path_edit.setPlaceholderText(tr("workshop_dir_path_placeholder"))
-        layout.addWidget(self.workshop_dir_path_edit, 1)
-
-        open_btn = QPushButton(tr("open_menu"))
-        open_btn.clicked.connect(self._open_workshop_dir_path)
-        layout.addWidget(open_btn)
-
-        browse_btn = QPushButton(tr("browse") + "...")
-        browse_btn.clicked.connect(self._browse_workshop_dir_path)
-        layout.addWidget(browse_btn)
-
-        self.workshop_dir_path_status = QLabel("")
-        layout.addWidget(self.workshop_dir_path_status)
-
-        return group
-
-    def _create_game_config_dir_path_section(self) -> QWidget:
-        group = QGroupBox(tr("game_config_dir_path_title"))
-        layout = QHBoxLayout(group)
-
-        layout.addWidget(QLabel(tr("path")))
-
-        self.game_config_dir_path_edit = QLineEdit()
-        self.game_config_dir_path_edit.setPlaceholderText(tr("game_config_dir_path_placeholder"))
-        layout.addWidget(self.game_config_dir_path_edit, 1)
-
-        open_btn = QPushButton(tr("open_menu"))
-        open_btn.clicked.connect(self._open_game_config_dir_path)
-        layout.addWidget(open_btn)
-
-        browse_btn = QPushButton(tr("browse") + "...")
-        browse_btn.clicked.connect(self._browse_game_config_dir_path)
-        layout.addWidget(browse_btn)
-
-        self.game_config_dir_path_status = QLabel("")
-        layout.addWidget(self.game_config_dir_path_status)
-
-        return group
-
-    def _create_default_save_dir_path_section(self) -> QWidget:
-        group = QGroupBox(tr("default_save_dir_path"))
-        layout = QHBoxLayout(group)
-
-        layout.addWidget(QLabel(tr("path")))
-
-        self.default_save_dir_path_edit = QLineEdit()
-        self.default_save_dir_path_edit.setPlaceholderText(tr("default_save_dir_path_placeholder"))
-        layout.addWidget(self.default_save_dir_path_edit, 1)
-
-        open_btn = QPushButton(tr("open_menu"))
-        open_btn.clicked.connect(self._open_default_save_dir_path)
-        layout.addWidget(open_btn)
-        browse_btn = QPushButton(tr("browse") + "...")
-        browse_btn.clicked.connect(self._browse_default_save_dir_path)
-        layout.addWidget(browse_btn)
-        self.default_save_dir_path_status = QLabel("")
-        layout.addWidget(self.default_save_dir_path_status)
-        return group
-
-    def _create_local_mods_section(self) -> QWidget:
-        group = QGroupBox(tr("local_mod_dir_path_title"))
-        layout = QHBoxLayout(group)
-
-        layout.addWidget(QLabel(tr("path")))
-
-        self.local_mod_dir_path_edit = QLineEdit()
-        self.local_mod_dir_path_edit.setPlaceholderText(tr("local_mod_dir_path_placeholder"))
-        layout.addWidget(self.local_mod_dir_path_edit, 1)
-
-        open_btn = QPushButton(tr("open_menu"))
-        open_btn.clicked.connect(self._open_local_mod_dir_path)
-        layout.addWidget(open_btn)
-
-        browse_btn = QPushButton(tr("browse") + "...")
-        browse_btn.clicked.connect(self._browse_local_mod_dir_path)
-        layout.addWidget(browse_btn)
-
-        self.local_mod_dir_path_status = QLabel("")
-        layout.addWidget(self.local_mod_dir_path_status)
-
+        status = self._path_status[field] = QLabel()
+        layout.addWidget(status)
         return group
 
     def _create_custom_paths_section(self) -> QWidget:
@@ -222,13 +180,15 @@ class GameSettingsDialog(QDialog):
         self.custom_paths_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.custom_paths_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.custom_paths_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.custom_paths_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.custom_paths_table.cellDoubleClicked.connect(self._edit_custom_path)
         self.custom_paths_table.verticalHeader().setVisible(False)
         layout.addWidget(self.custom_paths_table)
 
         btn_layout = QHBoxLayout()
 
         add_btn = QPushButton(tr("add_custom_path"))
-        add_btn.clicked.connect(self._add_custom_path)
+        add_btn.clicked.connect(lambda: self._show_custom_path_editor())
         btn_layout.addWidget(add_btn)
 
         open_btn = QPushButton(tr("open_selected"))
@@ -263,44 +223,13 @@ class GameSettingsDialog(QDialog):
 
         return layout
 
-    def _load_current_paths(self):
-        if self._config_manager:
-            custom_name = self._config_manager.get_custom_game_name()
-            if custom_name:
-                self.game_name_edit.setText(custom_name)
-
-        if self.game_dir_paths.game_dir_path:
-            self.game_dir_path_edit.setText(self.game_dir_paths.game_dir_path)
-
-        if self.game_dir_paths.local_mod_dir_path:
-            self.local_mod_dir_path_edit.setText(self.game_dir_paths.local_mod_dir_path)
-
-        if self.game_dir_paths.workshop_dir_path:
-            self.workshop_dir_path_edit.setText(self.game_dir_paths.workshop_dir_path)
-
-        if self.game_dir_paths.game_config_dir_path:
-            self.game_config_dir_path_edit.setText(self.game_dir_paths.game_config_dir_path)
-
-        if self.game_dir_paths.default_save_dir_path:
-            self.default_save_dir_path_edit.setText(self.game_dir_paths.default_save_dir_path)
-
-        self._load_custom_paths_to_table()
-
     def _load_custom_paths_to_table(self):
         self.custom_paths_table.setRowCount(0)
-        for key, path in self.game_dir_paths.custom_paths.items():
+        for key, path in self._custom_paths.items():
             row = self.custom_paths_table.rowCount()
             self.custom_paths_table.insertRow(row)
             self.custom_paths_table.setItem(row, 0, QTableWidgetItem(key))
             self.custom_paths_table.setItem(row, 1, QTableWidgetItem(path))
-
-    def _add_custom_path(self):
-        dialog = CustomPathDialog(self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            key, path = dialog.get_values()
-            if key and path:
-                self.game_dir_paths.custom_paths[key] = path
-                self._load_custom_paths_to_table()
 
     def _edit_custom_path(self):
         current_row = self.custom_paths_table.currentRow()
@@ -313,17 +242,20 @@ class GameSettingsDialog(QDialog):
         if not key_item or not path_item:
             return
 
-        old_key = key_item.text()
-        old_path = path_item.text()
+        self._show_custom_path_editor(key_item.text(), path_item.text())
 
+    def _show_custom_path_editor(self, old_key: str = "", old_path: str = ""):
         dialog = CustomPathDialog(self, old_key, old_path)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            new_key, new_path = dialog.get_values()
-            if new_key and new_path:
-                if old_key != new_key and old_key in self.game_dir_paths.custom_paths:
-                    del self.game_dir_paths.custom_paths[old_key]
-                self.game_dir_paths.custom_paths[new_key] = new_path
-                self._load_custom_paths_to_table()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            key, path = dialog.get_values()
+        finally:
+            dialog.deleteLater()
+        if old_key != key:
+            self._custom_paths.pop(old_key, None)
+        self._custom_paths[key] = path
+        self._load_custom_paths_to_table()
 
     def _remove_custom_path(self):
         current_row = self.custom_paths_table.currentRow()
@@ -332,107 +264,42 @@ class GameSettingsDialog(QDialog):
 
         key_item = self.custom_paths_table.item(current_row, 0)
         if key_item:
-            key = key_item.text()
-            if key in self.game_dir_paths.custom_paths:
-                del self.game_dir_paths.custom_paths[key]
-                self._load_custom_paths_to_table()
+            self._custom_paths.pop(key_item.text(), None)
+            self._load_custom_paths_to_table()
 
-    def _open_path_with_check(self, path: str) -> bool:
-        """检查路径并打开，返回是否成功"""
+    def _open_path_with_check(self, path: str):
         if not path:
             QMessageBox.warning(self, tr("error_title"), tr("path_empty"))
-            return False
+            return
         if not os.path.exists(path):
             QMessageBox.warning(self, tr("error_title"), tr("path_not_exist"))
-            return False
+            return
         PlatformUtils.open_path(path)
-        return True
-
-    def _open_game_dir_path(self):
-        self._open_path_with_check(self.game_dir_path_edit.text().strip())
-
-    def _open_workshop_dir_path(self):
-        self._open_path_with_check(self.workshop_dir_path_edit.text().strip())
-
-    def _open_game_config_dir_path(self):
-        self._open_path_with_check(self.game_config_dir_path_edit.text().strip())
-
-    def _open_local_mod_dir_path(self):
-        self._open_path_with_check(self.local_mod_dir_path_edit.text().strip())
-
-    def _open_default_save_dir_path(self):
-        self._open_path_with_check(self.default_save_dir_path_edit.text().strip())
 
     def _open_custom_path(self):
-        current_row = self.custom_paths_table.currentRow()
-        if current_row < 0:
-            return
-
-        path_item = self.custom_paths_table.item(current_row, 1)
-        if not path_item:
-            return
-        path = path_item.text()
-        if not path:
-            QMessageBox.warning(self, tr("error_title"), tr("path_empty"))
-            return
-        if not os.path.exists(path):
-            QMessageBox.warning(self, tr("error_title"), tr("path_not_exist"))
-            return
-        PlatformUtils.open_path(path)
+        row = self.custom_paths_table.currentRow()
+        if row >= 0:
+            item = self.custom_paths_table.item(row, 1)
+            if item is not None:
+                self._open_path_with_check(item.text())
 
     def _auto_detect_paths(self):
-        from plugin_system import GamePaths
+        try:
+            detected = self._game_adapter.create_detector().detect_game_dir_paths()
+        except (Exception, SystemExit):
+            logger.exception("Plugin path detection failed")
+            self.detect_status.setText(tr("not_detected"))
+            return
 
-        if self._game_adapter:
-            detector = self._game_adapter.create_detector()
-            detected = detector.detect_game_dir_paths()
-        else:
-            detected = GamePaths()
-
-        if detected.game_dir_path:
-            self.game_dir_path_edit.setText(detected.game_dir_path)
-            self.game_dir_path_status.setText("✓ " + tr("detected"))
-            self.game_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-        else:
-            self.game_dir_path_status.setText("✗ " + tr("not_detected"))
-            self.game_dir_path_status.setProperty("statusType", StatusType.ERROR.value)
-        refresh_widget_style(self.game_dir_path_status)
-
-        if detected.local_mod_dir_path:
-            self.local_mod_dir_path_edit.setText(detected.local_mod_dir_path)
-            self.local_mod_dir_path_status.setText("✓ " + tr("detected"))
-            self.local_mod_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-        else:
-            self.local_mod_dir_path_status.setText("— " + tr("not_detected"))
-            self.local_mod_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-        refresh_widget_style(self.local_mod_dir_path_status)
-
-        if detected.workshop_dir_path:
-            self.workshop_dir_path_edit.setText(detected.workshop_dir_path)
-            self.workshop_dir_path_status.setText("✓ " + tr("detected"))
-            self.workshop_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-        else:
-            self.workshop_dir_path_status.setText("— " + tr("not_detected"))
-            self.workshop_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-        refresh_widget_style(self.workshop_dir_path_status)
-
-        if detected.game_config_dir_path:
-            self.game_config_dir_path_edit.setText(detected.game_config_dir_path)
-            self.game_config_dir_path_status.setText("✓ " + tr("detected"))
-            self.game_config_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-        else:
-            self.game_config_dir_path_status.setText("— " + tr("not_detected"))
-            self.game_config_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-        refresh_widget_style(self.game_config_dir_path_status)
-
-        if detected.default_save_dir_path:
-            self.default_save_dir_path_edit.setText(detected.default_save_dir_path)
-            self.default_save_dir_path_status.setText("✓ " + tr("detected"))
-            self.default_save_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-        else:
-            self.default_save_dir_path_status.setText("— " + tr("not_detected"))
-            self.default_save_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-        refresh_widget_style(self.default_save_dir_path_status)
+        for field, edit in self._path_inputs.items():
+            path = getattr(detected, field, "")
+            if isinstance(path, str) and path:
+                edit.setText(path)
+                self._set_path_status(field, StatusType.SUCCESS, "detected", "✓ ")
+            elif field == "game_dir_path":
+                self._set_path_status(field, StatusType.ERROR, "not_detected", "✗ ")
+            else:
+                self._set_path_status(field, StatusType.DISABLED, "not_detected", "— ")
 
         libraries_info = SteamDetector.get_steam_libraries_info()
         if libraries_info:
@@ -440,159 +307,67 @@ class GameSettingsDialog(QDialog):
         else:
             self.detect_status.setText(tr("steam_not_detected"))
 
-    def _browse_game_dir_path(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("game_dir_path"))
+    def _browse_path(self, field: str, title: str):
+        folder = QFileDialog.getExistingDirectory(self, tr(title))
         if folder:
-            self.game_dir_path_edit.setText(folder)
-            self._validate_game_dir_path()
+            self._path_inputs[field].setText(folder)
+            if field in self._path_validators:
+                self._validate_path(field)
 
-    def _browse_workshop_dir_path(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("workshop_dir_path"))
-        if folder:
-            self.workshop_dir_path_edit.setText(folder)
+    def _set_path_status(self, field: str, status: StatusType, key: str, prefix: str = ""):
+        label = self._path_status[field]
+        label.setText(prefix + tr(key))
+        label.setProperty(PropertyName.STATUS_TYPE.value, status.value)
+        refresh_widget_style(label)
 
-    def _browse_game_config_dir_path(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("game_config_dir_path_title"))
-        if folder:
-            self.game_config_dir_path_edit.setText(folder)
-            self._validate_game_config_dir_path()
-
-    def _browse_default_save_dir_path(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("default_save_dir_path_title"))
-        if folder:
-            self.default_save_dir_path_edit.setText(folder)
-            self._validate_default_save_dir_path()
-
-    def _validate_game_config_dir_path(self):
-        path = self.game_config_dir_path_edit.text().strip()
+    def _validate_path(self, field: str) -> bool:
+        path = self._path_inputs[field].text().strip()
         if not path:
-            self.game_config_dir_path_status.setText("— " + tr("optional"))
-            self.game_config_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-            refresh_widget_style(self.game_config_dir_path_status)
+            if field == "game_dir_path":
+                self._set_path_status(field, StatusType.WARNING, "please_set_game_dir_path")
+                return False
+            self._set_path_status(field, StatusType.DISABLED, "optional", "— ")
             return True
 
-        if os.path.isdir(path):
-            self.game_config_dir_path_status.setText("✓ " + tr("valid"))
-            self.game_config_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-            refresh_widget_style(self.game_config_dir_path_status)
-            return True
+        try:
+            valid = bool(self._path_validators[field](path))
+        except (Exception, SystemExit):
+            logger.exception("Could not validate %s", field)
+            valid = False
+        if valid:
+            self._set_path_status(field, StatusType.SUCCESS, "valid", "✓ ")
         else:
-            self.game_config_dir_path_status.setText("✗ " + tr("invalid"))
-            self.game_config_dir_path_status.setProperty("statusType", StatusType.ERROR.value)
-            refresh_widget_style(self.game_config_dir_path_status)
-            return False
-
-    def _validate_default_save_dir_path(self):
-        path = self.default_save_dir_path_edit.text().strip()
-        if not path:
-            self.default_save_dir_path_status.setText("— " + tr("optional"))
-            self.default_save_dir_path_status.setProperty("statusType", StatusType.DISABLED.value)
-            refresh_widget_style(self.default_save_dir_path_status)
-            return True
-
-        if os.path.isdir(path):
-            # self.default_save_dir_path_status.setText("✓ " + tr("valid"))
-            self.default_save_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-            refresh_widget_style(self.default_save_dir_path_status)
-            return True
-        else:
-            self.default_save_dir_path_status.setText("✗ " + tr("invalid"))
-            self.default_save_dir_path_status.setProperty("statusType", StatusType.ERROR.value)
-            refresh_widget_style(self.default_save_dir_path_status)
-            return False
-
-    def _validate_game_dir_path(self):
-        path = self.game_dir_path_edit.text().strip()
-        if not path:
-            self.game_dir_path_status.setText(tr("please_set_game_dir_path"))
-            self.game_dir_path_status.setProperty("statusType", StatusType.WARNING.value)
-            refresh_widget_style(self.game_dir_path_status)
-            return False
-
-        if self._game_adapter:
-            is_valid = self._game_adapter.validate_game_dir_path(path)
-        else:
-            is_valid = os.path.isdir(path) and os.path.exists(os.path.join(path, "Modules"))
-
-        if is_valid:
-            self.game_dir_path_status.setText("✓ " + tr("valid"))
-            self.game_dir_path_status.setProperty("statusType", StatusType.SUCCESS.value)
-            refresh_widget_style(self.game_dir_path_status)
-            return True
-        else:
-            self.game_dir_path_status.setText("✗ " + tr("invalid_modules"))
-            self.game_dir_path_status.setProperty("statusType", StatusType.ERROR.value)
-            refresh_widget_style(self.game_dir_path_status)
-            return False
-
-    def _browse_local_mod_dir_path(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("local_mod_dir_path_title"))
-        if folder:
-            self.local_mod_dir_path_edit.setText(folder)
-
-    def _validate_mod_paths(self) -> bool:
-        """验证Mod路径（本地mod路径和创意工坊路径至少需要一个）"""
-        local_path = self.local_mod_dir_path_edit.text().strip()
-        workshop_dir_path = self.workshop_dir_path_edit.text().strip()
-
-        if not local_path and not workshop_dir_path:
-            QMessageBox.warning(
-                self,
-                tr("error_title"),
-                tr("mod_path_required")
-            )
-            return False
-        return True
+            self._set_path_status(field, StatusType.ERROR, "invalid", "✗ ")
+        return valid
 
     def _accept_settings(self):
-        game_dir_path = self.game_dir_path_edit.text().strip()
-
-        if not game_dir_path:
+        paths = {field: edit.text().strip() for field, edit in self._path_inputs.items()}
+        if not paths["game_dir_path"]:
             QMessageBox.warning(self, tr("error_title"), tr("please_set_game_dir_path"))
             return
 
-        if self._game_adapter:
-            is_valid = self._game_adapter.validate_game_dir_path(game_dir_path)
-        else:
-            is_valid = os.path.isdir(game_dir_path) and os.path.exists(os.path.join(game_dir_path, "Modules"))
-
-        if not is_valid:
+        if not self._validate_path("game_dir_path"):
             reply = QMessageBox.question(
-                self, tr("confirm_delete"),
-                tr("confirm_save_invalid"),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                self, tr("confirm_delete"), tr("confirm_save_invalid"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        if not self._validate_mod_paths():
+        if not (paths["local_mod_dir_path"] or paths["workshop_dir_path"]):
+            QMessageBox.warning(self, tr("error_title"), tr("mod_path_required"))
             return
 
-        custom_name = self.game_name_edit.text().strip()
-        if self._config_manager:
-            self._config_manager.set_custom_game_name(custom_name)
-
-        self.result_paths = GamePaths(
-            game_dir_path=self.game_dir_path_edit.text().strip(),
-            workshop_dir_path=self.workshop_dir_path_edit.text().strip(),
-            game_config_dir_path=self.game_config_dir_path_edit.text().strip(),
-            local_mod_dir_path=self.local_mod_dir_path_edit.text().strip(),
-            default_save_dir_path=self.default_save_dir_path_edit.text().strip(),
-            custom_paths=self.game_dir_paths.custom_paths
-        )
-
+        self._result_paths = GamePaths(**paths, custom_paths=self._custom_paths.copy())
         self.accept()
 
-    def get_paths(self) -> Optional[GamePaths]:
-        return self.result_paths
+    def get_paths(self) -> GamePaths | None:
+        return self._result_paths
 
 
 class CustomPathDialog(QDialog):
     def __init__(self, parent=None, key: str = "", path: str = ""):
         super().__init__(parent)
-        self._key = key
-        self._path = path
-
         self.setWindowTitle(tr("custom_path_dialog_title"))
         self.setMinimumWidth(500)
 

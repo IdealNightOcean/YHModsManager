@@ -69,6 +69,8 @@ QComboBox[comboBoxType="tag"] {
 }
 
 QComboBox[comboBoxType="tag"]:hover {
+    background-color: ${colors.combo_hover};
+    border: 1px solid ${colors.border_focus};
     border-color: ${colors.border_light};
 }
 
@@ -77,6 +79,9 @@ QComboBox[comboBoxType="tag"] QAbstractItemView {
     border: 1px solid ${colors.border};
     border-radius: ${border_radius.menu}px;
     selection-background-color: ${colors.accent};
+    selection-color: ${colors.combo_text};
+    color: ${colors.combo_text};
+    outline: none;
     padding: 4px;
 }
 
@@ -143,11 +148,6 @@ QLabel[labelType="toggle_text"][toggleState="disabled"] {
 /* ========================================
    颜色预览按钮样式
    ======================================== */
-
-QPushButton[buttonType="color_preview"] {
-    border: 1px solid ${colors.border};
-    border-radius: 4px;
-}
 
 QPushButton[buttonType="color_preview"]:hover {
     border-color: ${colors.accent};

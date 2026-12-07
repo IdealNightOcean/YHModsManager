@@ -20,19 +20,26 @@
 
 import logging
 import os
+import json
+import re
+import tempfile
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from . import Mod
-from .config import GamePaths, GameInfo, PluginConfig, SaveParseResult, SaveParserCapability, GameMetadata, ModMetadata
+from .config import GamePaths, GameInfo, PluginConfig, SaveParseResult, SaveParserCapability, GameMetadata, ModMetadata, ModProfile
 from .enum_types import ModType, ModIssueStatus
 from .events import PluginEventType, PluginEvent
-from .menu import PluginMenuItem, PluginType
+from .menu import GameSettingChoice, PluginMenuItem, PluginPage, PluginType, ProfileExport, ProfileImporter
+from .identity import ModIdentity
+from .source import ModSource
+from .ui_enums import LaunchMethod
 from .utils import PluginResult
 
 if TYPE_CHECKING:
     from .protocols import (
         ManagerCollectionProtocol,
+        SaveImportContextProtocol,
         I18nProtocol,
     )
 
@@ -251,7 +258,6 @@ class ModParserBase(ABC):
     
     子类需要实现:
     - _parse_mod(): 解析单个Mod
-    - _is_version_compatible(): 版本兼容性检查(可选)
     
     设计原则：
     - 解析器仅负责解析，不负责存储
@@ -266,7 +272,6 @@ class ModParserBase(ABC):
     MOD_METADATA_FILE: str = ""
     CORE_MOD_ID: str = ""
     DLC_MOD_IDS: set = set()
-    ID_SEPARATOR = "@"
 
     def __init__(
             self,
@@ -346,7 +351,8 @@ class ModParserBase(ABC):
             for item in os.listdir(directory):
                 mod_path = os.path.join(directory, item)
                 if os.path.isdir(mod_path):
-                    mod = self._parse_mod(mod_path, mod_type=mod_type)
+                    source = ModSource("builtin", "game") if mod_type in (ModType.CORE, ModType.DLC) else ModSource()
+                    mod = self._parse_mod(mod_path, mod_type=mod_type, source=source)
                     if mod:
                         self._add_mod(mods, mod_id_map, mod)
         except PermissionError as e:
@@ -358,18 +364,28 @@ class ModParserBase(ABC):
             for item in os.listdir(directory):
                 mod_path = os.path.join(directory, item)
                 if os.path.isdir(mod_path):
-                    workshop_id = item if item.isdigit() else None
-                    mod = self._parse_mod(mod_path, mod_type=ModType.WORKSHOP, workshop_id=workshop_id)
+                    source = ModSource("workshop", "steam", item)
+                    mod = self._parse_mod(mod_path, mod_type=ModType.WORKSHOP, source=source)
                     if mod:
                         self._add_mod(mods, mod_id_map, mod)
         except PermissionError as e:
             logger.warning(f"Permission denied scanning workshop directory {directory}: {e}")
+
+    def get_mod_identity(self, mod: Mod) -> ModIdentity:
+        """Game-defined key, finalized with structured source before deduplication."""
+        return mod.identity or ModIdentity((mod.original_id,))
 
     def _add_mod(self, mods: List[Mod], mod_id_map: Dict[str, Mod], mod: Mod):
         """添加Mod到列表，检测重复
         
         只保留第一个出现的mod，并在第一个mod上标记存在重复
         """
+        identity = self.get_mod_identity(mod)
+        if not isinstance(identity, ModIdentity):
+            raise TypeError("get_mod_identity() must return ModIdentity")
+        mod.identity = identity
+        mod.id = identity.to_mod_id(mod.source)
+
         if mod.id in mod_id_map:
             existing_mod = mod_id_map[mod.id]
             existing_mod.add_issue(ModIssueStatus.DUPLICATE)
@@ -388,7 +404,7 @@ class ModParserBase(ABC):
         return original_type
 
     @abstractmethod
-    def _parse_mod(self, mod_path: str, mod_type: ModType = ModType.LOCAL, workshop_id: Optional[str] = None) -> \
+    def _parse_mod(self, mod_path: str, mod_type: ModType = ModType.LOCAL, source: Optional[ModSource] = None) -> \
             Optional[Mod]:
         """解析单个Mod，子类必须实现"""
         pass
@@ -482,12 +498,12 @@ class PluginBase(ABC):
 
     @staticmethod
     def get_toolbar_items() -> List[Dict[str, Any]]:
-        """获取插件提供的工具栏按钮"""
+        """返回 label、action_id 以及可选 tooltip、enabled，动作交给 on_menu_action。"""
         return []
 
     @staticmethod
     def get_panels() -> List[Dict[str, Any]]:
-        """获取插件提供的面板"""
+        """返回 id、title、widget_factory 以及可选 position、visible。"""
         return []
 
     @staticmethod
@@ -515,10 +531,6 @@ class PluginBase(ABC):
         """处理菜单动作"""
         return None
 
-    def on_game_changed(self, game_id: str) -> None:
-        """游戏切换时的回调"""
-        pass
-
     def on_event(self, event: PluginEvent) -> None:
         """事件处理回调"""
         pass
@@ -541,23 +553,42 @@ class PluginBase(ABC):
             return False
 
         try:
-            from core.json_serializer import get_json_manager
-            json_manager = get_json_manager()
-            return json_manager.save_dict_to_file(self._config, self._config_file_path)
+            config_dir = os.path.dirname(self._config_file_path)
+            os.makedirs(config_dir, exist_ok=True)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=config_dir, prefix=".plugin_",
+                    suffix=".json", delete=False
+                ) as file:
+                    temp_path = file.name
+                    json.dump(self._config, file, ensure_ascii=False, indent=2)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temp_path, self._config_file_path)
+                return True
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
         except Exception as e:
             logger.error(f"Failed to save plugin config to {self._config_file_path}: {e}")
             return False
 
     def load_config(self, config_dir: str) -> bool:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", self.PLUGIN_ID):
+            logger.error("Invalid plugin ID for config path: %r", self.PLUGIN_ID)
+            return False
         self._config_file_path = os.path.join(config_dir, "plugins", f"{self.PLUGIN_ID}.json")
 
         if not os.path.exists(self._config_file_path):
             return False
 
         try:
-            from core.json_serializer import get_json_manager
-            json_manager = get_json_manager()
-            self._config = json_manager.load_dict_from_file(self._config_file_path, default={})
+            with open(self._config_file_path, "r", encoding="utf-8") as file:
+                loaded = json.load(file)
+            if not isinstance(loaded, dict):
+                raise ValueError("Plugin config must be a JSON object")
+            self._config = loaded
             return True
         except Exception as e:
             logger.error(f"Failed to load plugin config from {self._config_file_path}: {e}")
@@ -685,43 +716,17 @@ class PluginBase(ABC):
             {"plugin_id": self.PLUGIN_ID}
         )
 
-    def static_error_check(self, mods: List[Mod], game_metadata: GameMetadata) -> None:
-        """拓展静态Mod错误检测
-        
-        在Mod加载时调用一次，用于检测Mod本身的静态问题。
-        插件应直接调用 mod.add_issue() 添加问题标记。
-        
-        Args:
-            mods: Mod列表
-            game_metadata: 游戏元数据（已缓存，无需重新加载）
-        """
-        pass
-
-    def dynamic_error_check(self, mods: List[Mod], game_metadata: GameMetadata,
-                            manager_collection: "ManagerCollectionProtocol") -> None:
-        """拓展动态Mod错误检测
-        
-        在启用列表发生变化时实时调用，用于检测Mod之间的动态依赖问题。
-        插件应直接调用 mod.add_issue() 添加问题标记。
-        
-        Args:
-            mods: Mod列表
-            game_metadata: 游戏元数据（已缓存，无需重新加载）
-            manager_collection: 管理者集合
-        """
-        pass
+    def create_background_analyzer(self):
+        """Return an independent, manager-free analyzer, or None."""
+        return None
 
     @staticmethod
     def custom_topological_sort(mods: List[Mod],
-                                manager_collection: "ManagerCollectionProtocol") -> None:
-        """自定义拓扑排序
-        
-        Args:
-            mods: Mod列表
-            manager_collection: 管理者集合
-        
-        Returns:
-            排序后的Mod列表，返回None表示使用默认排序
+                                manager_collection: "ManagerCollectionProtocol") -> List[Mod] | None:
+        """为当前目录提供自定义顺序。
+
+        mods 是包含启用项和禁用项的独立副本。返回所有 Mod 或所有启用 Mod 的完整排列，
+        宿主会从结果提取启用项的顺序。返回 None 使用默认排序。
         """
         return None
 
@@ -731,7 +736,7 @@ class PluginBase(ABC):
         """拓展Mod列表右键菜单
         
         Args:
-            selected_mods: 选中的Mod列表
+            selected_mods: 选中的 Mod 副本
             manager_collection: 管理者集合
         
         Returns:
@@ -746,7 +751,7 @@ class PluginBase(ABC):
         
         Args:
             action_id: 动作ID
-            selected_mods: 选中的Mod列表
+            selected_mods: 选中的 Mod 副本，修改目录请使用管理者集合中的 Mod 命令
             manager_collection: 管理者集合
         
         Returns:
@@ -810,6 +815,30 @@ class GameAdapter(PluginBase):
         self._config: PluginConfig = config
         self._game_info: Optional[GameInfo] = self._config.game_info if self._config else None
 
+    def get_pages(self, manager_collection: "ManagerCollectionProtocol") -> List[PluginPage]:
+        """Return main-window pages for this game. Factories run on the UI thread on first access."""
+        return []
+
+    def get_default_profile_options(self, paths: GamePaths) -> Dict[str, Any]:
+        """Read initial game settings for a profile that has no game options yet."""
+        return {}
+
+    def get_profile_export(self, manager_collection: "ManagerCollectionProtocol") -> ProfileExport | None:
+        """Offer an alternate profile export next to the manager's standard JSON export."""
+        return None
+
+    def get_profile_import(self, manager_collection: "ManagerCollectionProtocol") -> ProfileImporter | None:
+        """Offer a game-specific JSON import using the manager's normal profile import flow."""
+        return None
+
+    def get_game_setting_choices(self, manager_collection: "ManagerCollectionProtocol") -> list[GameSettingChoice]:
+        """Provide game-specific options for the Game Settings dialog."""
+        return []
+
+    def on_profile_saved(self, manager_collection: "ManagerCollectionProtocol", name: str, profile: ModProfile) -> str:
+        """Handle a user profile save. Return a message if an additional operation needs attention."""
+        return ""
+
     @property
     def game_id(self) -> str:
         """获取游戏ID"""
@@ -854,6 +883,20 @@ class GameAdapter(PluginBase):
         """
         pass
 
+    def launch_game(self, launch_method: LaunchMethod,
+                    manager_collection: "ManagerCollectionProtocol") -> Tuple[bool, str]:
+        """Run the optional preparation hook, then dispatch the selected launcher."""
+        if launch_method == LaunchMethod.NATIVE:
+            launch = self.launch_game_native
+        elif launch_method == LaunchMethod.STEAM:
+            launch = self.launch_game_steam
+        else:
+            raise ValueError(f"Unsupported launch method: {launch_method}")
+        success, message = self.prepare_for_launch(manager_collection)
+        if not success:
+            return False, message or "launch_prepare_failed"
+        return launch(manager_collection)
+
     @abstractmethod
     def launch_game_native(self, manager_collection: "ManagerCollectionProtocol") -> Tuple[bool, str]:
         """本地启动游戏
@@ -889,9 +932,9 @@ class GameAdapter(PluginBase):
         return []
 
     @staticmethod
-    def parse_save_file(file_path: str, manager_collection: "ManagerCollectionProtocol" = None,
+    def parse_save_file(file_path: str, manager_collection: Optional["SaveImportContextProtocol"] = None,
                         **kwargs) -> SaveParseResult:
-        """解析存档文件（可选实现）"""
+        """在后台线程中使用独立会话快照解析存档文件。"""
         return SaveParseResult.error("Save parsing not implemented")
 
     @staticmethod
@@ -949,11 +992,8 @@ class GameAdapter(PluginBase):
             mod_id=mod.id,
             name=mod.name,
             version=mod.version,
+            source=mod.source,
         )
-
-    def static_error_check(self, mods: List[Mod], game_metadata: GameMetadata) -> None:
-        """静态错误检测（可选实现）"""
-        pass
 
     @staticmethod
     def detect_game_version(paths: GamePaths) -> str:
@@ -1005,13 +1045,13 @@ class GameAdapter(PluginBase):
 
     @staticmethod
     def create_save_import_profile(parse_result: SaveParseResult,
-                                   manager_collection: "ManagerCollectionProtocol") -> Optional[Any]:
+                                   manager_collection: "SaveImportContextProtocol") -> Optional[Any]:
         """从存档解析结果创建导入配置（可选实现）"""
         return None
 
     @staticmethod
     def prepare_for_launch(manager_collection: "ManagerCollectionProtocol") -> Tuple[bool, str]:
-        """启动前准备（可选实现）"""
+        """可选准备钩子，由 launch_game 调用一次。"""
         return True, ""
 
     @staticmethod

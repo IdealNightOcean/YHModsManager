@@ -1,11 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
+import argparse
+import json
 import os
-import sys
 import platform
+from pathlib import Path
 
 block_cipher = None
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(SPEC))
+CONFIG_ROOT = os.path.join(PROJECT_ROOT, 'config')
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--channel', choices=('stable', 'dev', 'preview'), default='dev')
+parser.add_argument('--version')
+args = parser.parse_args()
+app_info = json.loads((Path(CONFIG_ROOT) / 'app_info.json').read_text(encoding='utf-8'))
+app_info['update_channel'] = args.channel
+if args.version:
+    app_info['current_version'] = args.version
+app_info_path = Path(workpath) / 'app_info.json'
+app_info_path.write_text(json.dumps(app_info, ensure_ascii=False), encoding='utf-8')
 
 def get_icon_path():
     """根据平台返回图标路径"""
@@ -31,7 +45,12 @@ a = Analysis(
     pathex=[PROJECT_ROOT],
     binaries=[],
     datas=[
-        (os.path.join(PROJECT_ROOT, 'config'), 'config'),
+        (str(app_info_path), 'config'),
+        (os.path.join(CONFIG_ROOT, 'log_config.json'), 'config'),
+        (os.path.join(CONFIG_ROOT, 'ui_constants.json'), 'config'),
+        (os.path.join(CONFIG_ROOT, 'i18n', '*.json'), 'config/i18n'),
+        (os.path.join(CONFIG_ROOT, 'themes', '*.json'), 'config/themes'),
+        (os.path.join(CONFIG_ROOT, 'styles', '*.qss'), 'config/styles'),
         (os.path.join(PROJECT_ROOT, 'icons'), 'icons'),
     ],
     hiddenimports=[
@@ -42,6 +61,7 @@ a = Analysis(
         'watchdog',
         'watchdog.observers',
         'watchdog.events',
+        'sqlite3',
         'xml',
         'xml.etree',
         'xml.etree.ElementTree',
@@ -56,6 +76,7 @@ a = Analysis(
         'plugins',
         'plugins_dev',
         'scripts',
+        'tests',
         'docs',
         'cache',
         '.git',
@@ -79,7 +100,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='YHModsManager',
+    name='YHModsManager' if args.channel == 'stable' else f'YHModsManager-{args.channel}',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -1,156 +1,72 @@
-from typing import List, Tuple, Optional
+from dataclasses import dataclass
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QWidget, QScrollArea, QApplication
-)
+from PyQt6.QtWidgets import QPlainTextEdit, QPushButton
+from yh_mods_manager_sdk.ui_enums import PropertyName
 
 from ..i18n import tr
-from ..styles import get_calculated_font_size, FontSize
+from ..styles import get_ui_constant
+from ..ui_enums import ScrollAreaType
+from .validation_list_dialog import ValidationListDialog
 
 
-class ValidationResultDialog(QDialog):
-    def __init__(self, errors: List[str], base_font_size: int = 14, parent=None,
-                 enabled_order: Optional[List[str]] = None):
-        super().__init__(parent)
-        self._errors = errors
-        self._base_font_size = base_font_size
-        self._enabled_order = enabled_order or []
-        self._sorted_errors: List[Tuple[int, str, str]] = []
-        self._setup_ui()
+@dataclass(frozen=True, slots=True)
+class ValidationIssue:
+    position: int
+    mod_name: str
+    message: str
 
-    def _setup_ui(self):
-        self.setWindowTitle(tr("validation_result"))
-        self.setMinimumWidth(550)
-        self.setMinimumHeight(400)
+    def display_text(self) -> str:
+        return f"• [{self.position}] {self.mod_name}: {self.message}"
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 16, 16, 16)
 
-        self._apply_dialog_style()
+class ValidationResultDialog(ValidationListDialog):
+    REPAIR = 2
 
-        count = len(self._errors)
-        info_label = QLabel(tr("validation_issues_count").format(count))
-        info_label.setWordWrap(True)
-        info_label.setProperty("labelType", "validation_info")
-        font = info_label.font()
-        font.setBold(True)
-        font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.BASE))
-        info_label.setFont(font)
-        layout.addWidget(info_label)
+    def __init__(self, issues: list[ValidationIssue], base_font_size: int = 14, parent=None,
+                 *, allow_repair: bool = False):
+        self._issue_count = len(issues)
+        self._issue_text = "\n".join(issue.display_text() for issue in issues)
+        self._allow_repair = allow_repair
+        super().__init__(base_font_size, parent)
 
-        self._sorted_errors = self._sort_errors_by_enabled_order(self._errors)
+    def _create_action_buttons(self, btn_layout):
+        if self._allow_repair:
+            repair = QPushButton(tr("dependency_repair"))
+            repair.clicked.connect(lambda: self.done(self.REPAIR))
+            btn_layout.addWidget(repair)
+        super()._create_action_buttons(btn_layout)
 
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll_area.setProperty("scrollAreaType", "validation")
+    def _get_config_key(self) -> str:
+        return 'validation_result_dialog'
 
-        scroll_content = QWidget()
-        scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(8, 8, 8, 8)
-        scroll_layout.setSpacing(4)
+    def _get_window_title_key(self) -> str:
+        return "validation_result"
 
-        for order_num, mod_name, error_msg in self._sorted_errors:
-            if order_num > 0:
-                error_label = QLabel(f"• [{order_num}] {error_msg}")
-            else:
-                error_label = QLabel(f"• {error_msg}")
-            error_label.setWordWrap(True)
-            error_label.setProperty("labelType", "validation_error")
-            scroll_layout.addWidget(error_label)
+    def _get_info_text(self) -> str:
+        return tr("validation_issues_count").format(self._issue_count)
 
-        scroll_layout.addStretch()
-        scroll_area.setWidget(scroll_content)
-        layout.addWidget(scroll_area)
+    def _create_content(self, config_key: str) -> QPlainTextEdit:
+        details = QPlainTextEdit(self._issue_text)
+        details.setReadOnly(True)
+        details.setProperty(PropertyName.SCROLL_AREA_TYPE.value, ScrollAreaType.VALIDATION.value)
+        details.document().setDocumentMargin(get_ui_constant(config_key, 'scroll_margin', 8))
+        return details
 
-        copy_layout = QHBoxLayout()
-        copy_layout.addStretch()
+    def _get_copy_text(self) -> str:
+        header = tr("validation_errors_copy_header")
+        return f"{header}\n{self._issue_text}" if self._issue_text else header
 
-        self.copy_btn = QPushButton(tr("copy_validation_errors"))
-        self.copy_btn.setProperty("buttonType", "standard")
-        self.copy_btn.clicked.connect(self._copy_errors)
-        copy_layout.addWidget(self.copy_btn)
+    def _get_copy_button_text(self) -> str:
+        return "copy_validation_errors"
 
-        layout.addLayout(copy_layout)
-
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-
-        self.ok_btn = QPushButton(tr("ok"))
-        self.ok_btn.setProperty("buttonType", "accent")
-        self.ok_btn.clicked.connect(self.accept)
-        btn_layout.addWidget(self.ok_btn)
-
-        layout.addLayout(btn_layout)
-
-    def _apply_dialog_style(self):
-        self.setProperty("dialogType", "validation")
-
-    def _sort_errors_by_enabled_order(self, errors: List[str]) -> List[Tuple[int, str, str]]:
-        parsed_errors = []
-        order_map = {mod_id: idx + 1 for idx, mod_id in enumerate(self._enabled_order)}
-
-        for error in errors:
-            mod_id, mod_name, error_text = self._parse_error(error)
-            order_num = order_map.get(mod_id, 0)
-            display_text = f"{mod_name}: {error_text}" if mod_name else error_text
-            parsed_errors.append((order_num, mod_id, display_text))
-
-        parsed_errors.sort(key=lambda x: (x[0] if x[0] > 0 else float('inf'), x[1].lower()))
-
-        return parsed_errors
+    def _get_reset_copy_button_text(self) -> str:
+        return "copy_validation_errors"
 
     @staticmethod
-    def _parse_error(error: str) -> Tuple[str, str, str]:
-        import re
-        match = re.match(r"\[([^\]]+)\]'([^']+)':\s*(.+)", error)
-        if match:
-            return match.group(1), match.group(2), match.group(3)
-
-        match = re.search(r"'([^']+)'", error)
-        if match:
-            mod_name = match.group(1)
-            return mod_name, mod_name, error
-
-        words = error.split()
-        mod_name = words[0] if words else "Unknown"
-        return mod_name, mod_name, error
-
-    def _copy_errors(self):
-        lines = [tr("validation_errors_copy_header")]
-        for order_num, mod_name, error_msg in self._sorted_errors:
-            if order_num > 0:
-                lines.append(f"• [{order_num}] {error_msg}")
-            else:
-                lines.append(f"• {error_msg}")
-
-        text = "\n".join(lines)
-        clipboard = QApplication.clipboard()
-        clipboard.setText(text)
-
-        self.copy_btn.setText(tr("copied"))
-        self.copy_btn.setProperty("buttonType", "copied")
-        self.copy_btn.style().unpolish(self.copy_btn)
-        self.copy_btn.style().polish(self.copy_btn)
-
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(1500, self._reset_copy_button)
-
-    def _reset_copy_button(self):
-        self.copy_btn.setText(tr("copy_validation_errors"))
-        self.copy_btn.setProperty("buttonType", "standard")
-        self.copy_btn.style().unpolish(self.copy_btn)
-        self.copy_btn.style().polish(self.copy_btn)
-
-    @staticmethod
-    def show_errors(errors: List[str], base_font_size: int = 14, parent=None,
-                    enabled_order: Optional[List[str]] = None) -> bool:
-        if not errors:
-            return False
-
-        dialog = ValidationResultDialog(errors, base_font_size, parent, enabled_order)
-        dialog.exec()
-        return True
+    def review(issues: list[ValidationIssue], base_font_size: int, parent=None, *, allow_repair: bool) -> bool:
+        """Display the issues and report whether the user requested a repair."""
+        dialog = ValidationResultDialog(issues, base_font_size, parent, allow_repair=allow_repair)
+        try:
+            return dialog.exec() == ValidationResultDialog.REPAIR
+        finally:
+            dialog.deleteLater()

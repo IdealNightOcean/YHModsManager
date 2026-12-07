@@ -162,34 +162,11 @@ QPushButton[buttonType="tag"]:pressed {
     background-color: ${colors.danger_hover} !important;
 }
 
-/* 透明按钮 */
-QPushButton[buttonType="transparent"] {
-    background: transparent;
-    border: none;
-    padding: 0;
-}
-
-/* 颜色按钮容器 */
-ColorButton {
-    background: transparent;
-    border: none;
-    padding: 0;
-}
-
-QPushButton[buttonType="color_picker"] {
-    background: transparent;
-    border: none;
-    padding: 0;
-}
-
-/* 清除颜色按钮 */
-QPushButton[buttonType="color_clear"] {
-    background: transparent;
-    border: none;
-    padding: 0;
-}
-
-/* 添加颜色按钮 */
+/* 透明与颜色按钮 */
+QPushButton[buttonType="transparent"],
+ColorButton,
+QPushButton[buttonType="color_picker"],
+QPushButton[buttonType="color_clear"],
 QPushButton[buttonType="color_add"] {
     background: transparent;
     border: none;

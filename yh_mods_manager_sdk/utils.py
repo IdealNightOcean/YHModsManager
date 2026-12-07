@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any
 
 from .enum_types import ModType, Platform
+from .identity import ModIdentity
+from .source import ModSource
 
 logger = logging.getLogger(__name__)
 
@@ -102,19 +104,24 @@ class PlatformUtils:
             return PluginResult.error("executable_not_found", path=exe_path)
 
         working_dir = kwargs.get('working_dir') or kwargs.get('cwd')
+        args = kwargs.get('args') or []
+        command = [exe_path, *args]
 
         try:
             platform = cls.current_platform()
             match platform:
                 case Platform.WINDOWS:
-                    subprocess.Popen([exe_path],
+                    subprocess.Popen(command,
                                      shell=False,
                                      cwd=working_dir,
                                      creationflags=subprocess.DETACHED_PROCESS)
                 case Platform.LINUX:
-                    subprocess.Popen([exe_path], cwd=working_dir)
+                    subprocess.Popen(command, cwd=working_dir)
                 case Platform.MACOS:
-                    subprocess.Popen(["open", exe_path], cwd=working_dir)
+                    open_command = ["open", exe_path]
+                    if args:
+                        open_command.extend(["--args", *args])
+                    subprocess.Popen(open_command, cwd=working_dir)
 
             return PluginResult.ok()
         except Exception as e:
@@ -156,25 +163,8 @@ class PlatformUtils:
 
 
 class ModIDUtils:
-    """Mod ID工具类"""
-
-    ID_SEPARATOR = "@"
+    """Generate manager IDs from game identity and structured provenance."""
 
     @staticmethod
-    def generate_mod_id(original_id: str, mod_type: ModType) -> str:
-        """生成Mod ID"""
-        return f"{original_id}{ModIDUtils.ID_SEPARATOR}{mod_type.value}"
-
-    @staticmethod
-    def parse_mod_id(mod_id: str) -> Tuple[str, str]:
-        """解析Mod ID，返回(original_id, type_str)"""
-        if ModIDUtils.ID_SEPARATOR in mod_id:
-            parts = mod_id.rsplit(ModIDUtils.ID_SEPARATOR, 1)
-            return parts[0], parts[1]
-        return mod_id, "local"
-
-    @staticmethod
-    def get_original_id(mod_id: str) -> str:
-        """获取原始ID"""
-        original_id, _ = ModIDUtils.parse_mod_id(mod_id)
-        return original_id
+    def generate_mod_id(original_id: str, source: ModSource) -> str:
+        return ModIdentity((original_id,)).to_mod_id(source)

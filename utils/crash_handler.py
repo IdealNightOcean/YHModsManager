@@ -8,11 +8,15 @@ import atexit
 import logging
 import os
 import platform
+import re
 import sys
 import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Callable, List, Dict, Any
+from uuid import uuid4
+
+from .file_utils import FileUtils
 
 logger = logging.getLogger(__name__)
 
@@ -128,12 +132,12 @@ class CrashHandler:
             self._ensure_log_dir()
 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"crash_{timestamp}.log"
+            filename = f"crash_{timestamp}_{uuid4().hex}.log"
             filepath = self.log_dir / filename
 
             crash_content = self._format_crash_log(exc_type, exc_value, exc_traceback)
 
-            with open(filepath, "w", encoding="utf-8") as f:
+            with open(filepath, "x", encoding="utf-8") as f:
                 f.write(crash_content)
 
             logger.info(f"Crash log saved to: {filepath}")
@@ -183,15 +187,13 @@ class CrashHandler:
         return "\n".join(lines)
 
     def _ensure_log_dir(self):
+        if not FileUtils.is_unredirected(self.log_dir):
+            raise OSError("Crash log directory is redirected")
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
     def _cleanup_old_logs(self):
         try:
-            log_files = sorted(
-                self.log_dir.glob("crash_*.log"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True
-            )
+            log_files = self.get_crash_logs()
 
             while len(log_files) > self.MAX_LOG_FILES:
                 old_file = log_files.pop()
@@ -208,11 +210,13 @@ class CrashHandler:
             logger.error(f"Failed to cleanup old logs: {e}")
 
     def get_crash_logs(self) -> List[Path]:
-        if not self.log_dir.exists():
+        if not self.log_dir.is_dir() or not FileUtils.is_unredirected(self.log_dir):
             return []
 
+        owned_name = re.compile(r"crash_\d{8}_\d{6}(?:_[0-9a-f]{32})?\.log")
         return sorted(
-            self.log_dir.glob("crash_*.log"),
+            (path for path in self.log_dir.glob("crash_*.log")
+             if owned_name.fullmatch(path.name) and not FileUtils.is_link(path) and path.is_file()),
             key=lambda p: p.stat().st_mtime,
             reverse=True
         )

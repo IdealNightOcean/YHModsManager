@@ -1,9 +1,22 @@
 {
-  "latest_version": "1.1.1",
-  "release_date": "2026-05-02",
-  "release_notes": "多语言支持",
-  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases",
+  "channel": "stable",
+  "latest_version": "2.0.0",
+  "release_date": "2026-12-07",
+  "breaking_change": true,
+  "release_notes": "这是一次破坏性更新。请备份旧版数据，从 GitHub Releases 下载 Windows x64 ZIP 并完整解压到新目录。v1.1.1 的模组方案需要重建，第三方插件需要 SDK 2 版本。",
+  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.0.0",
   "changelog": [
+    {
+      "version": "2.0.0",
+      "date": "2026-12-07",
+      "breaking_change": true,
+      "changes": [
+        "破坏性更新：请备份旧版 config、game_data 和 plugins，从项目 GitHub Releases 下载 Windows x64 ZIP，完整解压到独立目录。回退时从原目录运行旧版。",
+        "升级至 SDK 2。v1.1.1 的模组方案需在新版重建；旧标签和备注可能无法匹配新模组标识。第三方插件需要 SDK 2 版本。",
+        "新增方案对比、历史恢复点、排序撤销、管理器备份恢复和插件安全启动。",
+        "改进大列表刷新、模组批量操作、依赖检查和插件诊断。Windows 便携包内含六个游戏插件。"
+      ]
+    },
     {
       "version": "1.1.1",
       "date": "2026-05-02",
@@ -33,22 +46,22 @@
   ],
   "platforms": {
     "windows": {
-      "download_url": "https://github.com/IdealNightOcean/YHModsManager/releases/download/v1.1.1/YHModsManager_v1.1.1_Windows.zip",
-      "file_size": 40908654,
-      "file_name": "YHModsManager_v1.1.1_Windows.zip",
-      "checksum": ""
+      "download_url": "",
+      "file_size": 0,
+      "file_name": "",
+      "sha256": ""
     },
     "linux": {
       "download_url": "",
       "file_size": 0,
       "file_name": "",
-      "checksum": ""
+      "sha256": ""
     },
     "macos": {
       "download_url": "",
       "file_size": 0,
       "file_name": "",
-      "checksum": ""
+      "sha256": ""
     }
   }
 }

@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from .enum_types import Platform
+from .source import ModSource
 
 
 @dataclass
@@ -135,15 +136,7 @@ class GamePaths:
 
     def with_version(self, version: str) -> "GamePaths":
         """返回带有版本信息的新实例"""
-        return GamePaths(
-            game_dir_path=self.game_dir_path,
-            workshop_dir_path=self.workshop_dir_path,
-            game_config_dir_path=self.game_config_dir_path,
-            local_mod_dir_path=self.local_mod_dir_path,
-            default_save_dir_path=self.default_save_dir_path,
-            game_version=version,
-            custom_paths=self.custom_paths.copy()
-        )
+        return self.with_paths(game_version=version)
 
     def with_paths(self, **kwargs) -> "GamePaths":
         """返回更新了指定路径的新实例"""
@@ -289,6 +282,8 @@ class PluginConfig:
     default_settings: Dict[str, Any] = field(default_factory=dict)
     custom_data: Dict[str, Any] = field(default_factory=dict)
     case_sensitive_id: bool = False
+    supported_app_versions: List[str] = field(default_factory=list)
+    supported_game_versions: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -348,7 +343,7 @@ class ModMetadata:
     description: str = ""
     path: str = ""
     mod_type: str = ""
-    workshop_id: str = ""
+    source: ModSource = field(default_factory=ModSource)
     preview_image: str = ""
     supported_versions: List[str] = field(default_factory=list)
     dependencies: List[str] = field(default_factory=list)
@@ -371,3 +366,6 @@ class ModProfile:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     modified_at: str = field(default_factory=lambda: datetime.now().isoformat())
     mod_order: List[str] = field(default_factory=list)
+    # Keep references available when the corresponding Mods are absent.
+    mod_references: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    game_options: Dict[str, Any] = field(default_factory=dict)

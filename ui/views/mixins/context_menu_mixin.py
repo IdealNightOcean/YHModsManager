@@ -1,15 +1,17 @@
 import logging
-import subprocess
-import webbrowser
+from functools import partial
 from typing import List, Optional, Set
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMessageBox, QMenu
 
-from core.manager_collection import get_manager_collection
-from plugin_system import get_plugin_loader
-from yh_mods_manager_sdk import Mod, ModType, ModIssueStatus
+from core.mod_copy import copy_mods
+from plugin_system.plugin_loader import get_plugin_loader
+from yh_mods_manager_sdk import Mod, ModType, ModIssueStatus, PluginBase
 from yh_mods_manager_sdk.enum_extension import EnumExtension
+from ui.dialogs.background_task_dialog import run_background_task
 from ui.i18n import tr
+from ui.plugin_compatibility import warn_plugin_compatibility
 from ui.toast_widget import ToastManager
 from utils.mod_ui_utils import ModUIUtils
 
@@ -22,59 +24,66 @@ class ContextMenuMixin:
         if not item:
             return
 
-        selected_mods = self._get_selected_mods_for_context_menu()
+        selected_mods = self._get_selected_mods_for_context_menu(item)
         if not selected_mods:
             return
 
         is_multi_select = len(selected_mods) > 1
         menu = QMenu(self)
 
-        self._add_enable_disable_actions(menu, selected_mods, is_multi_select)
-        menu.addSeparator()
+        try:
+            self._add_enable_disable_actions(menu, selected_mods, is_multi_select)
+            menu.addSeparator()
 
-        self._add_tag_actions(menu, selected_mods, is_multi_select)
-        self._add_color_actions(menu, selected_mods, is_multi_select)
-        self._add_ignore_issue_actions(menu, selected_mods, is_multi_select)
-        menu.addSeparator()
+            self._add_tag_actions(menu, selected_mods, is_multi_select)
+            self._add_color_actions(menu, selected_mods, is_multi_select)
+            self._add_ignore_issue_actions(menu, selected_mods, is_multi_select)
+            menu.addSeparator()
 
-        self._add_copy_actions(menu, selected_mods, is_multi_select)
-        self._add_open_actions(menu, selected_mods, is_multi_select)
-        menu.addSeparator()
+            self._add_copy_actions(menu, selected_mods, is_multi_select)
+            self._add_open_actions(menu, selected_mods, is_multi_select)
+            menu.addSeparator()
 
-        self._add_delete_actions(menu, selected_mods, is_multi_select)
+            self._add_delete_actions(menu, selected_mods, is_multi_select)
+            self._add_plugin_menu_items(menu, selected_mods)
+            menu.exec(self.sender().mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
 
-        self._add_plugin_menu_items(menu, selected_mods)
+    def _context_mods_are_current(self, token, mods: List[Mod]) -> bool:
+        return token == self._game_session.token and all(
+            self.mod_service.get_mod_by_id(mod.id) is mod for mod in mods
+        )
 
-        menu.exec(self.sender().mapToGlobal(pos))
+    def _bind_mod_menu_action(self, action, mods: List[Mod], callback):
+        token = self._game_session.token
 
-    def _get_selected_mods_for_context_menu(self) -> List[Mod]:
-        selected_ids = self._selection_manager.get_selected_ids()
-        if not selected_ids:
-            item = self.sender().currentItem()
-            if item:
-                return [item.mod]
-            return []
+        def invoke():
+            if self._context_mods_are_current(token, mods):
+                callback()
 
-        mods = []
-        for mod_id in selected_ids:
-            mod = self._find_mod_by_id(mod_id)
-            if mod:
-                mods.append(mod)
-        return mods
+        action.triggered.connect(invoke)
+
+    def _get_selected_mods_for_context_menu(self, clicked_item) -> List[Mod]:
+        if not clicked_item.isSelected():
+            return [clicked_item.mod]
+
+        items = clicked_item.listWidget().selected_items_in_order()
+        return [mod for item in items if (mod := self.mod_service.get_mod_by_id(item.mod.id)) is not None]
 
     def _add_enable_disable_actions(self, menu: QMenu, selected_mods: List[Mod], is_multi_select: bool):
         deletable_mods = [m for m in selected_mods if m.mod_type not in (ModType.CORE, ModType.DLC)]
         if not deletable_mods:
             return
 
+        mod_ids = [mod.id for mod in deletable_mods]
         if self.sender() == self.disabled_list:
-            enable_action = menu.addAction(tr("enable"))
-            mod_ids = [m.id for m in deletable_mods]
-            enable_action.triggered.connect(lambda: self._enable_mods(mod_ids))
+            action = menu.addAction(tr("enable"))
+            callback = self._enable_mods
         else:
-            disable_action = menu.addAction(tr("disable"))
-            mod_ids = [m.id for m in deletable_mods]
-            disable_action.triggered.connect(lambda: self._disable_mods(mod_ids))
+            action = menu.addAction(tr("disable"))
+            callback = self._disable_mods
+        self._bind_mod_menu_action(action, deletable_mods, partial(callback, mod_ids))
 
     def _add_tag_actions(self, menu: QMenu, selected_mods: List[Mod], is_multi_select: bool):
         add_tag_menu = menu.addMenu(tr("add_common_tag"))
@@ -83,8 +92,8 @@ class ContextMenuMixin:
             for tag_config in enabled_tags:
                 display_name = tr(tag_config.name) if tag_config.name.startswith("tag_") else tag_config.name
                 tag_action = add_tag_menu.addAction(display_name)
-                tag_action.triggered.connect(
-                    lambda checked, t=tag_config.name, mods=selected_mods: self._batch_add_tag_to_mods(mods, t))
+                self._bind_mod_menu_action(tag_action, selected_mods,
+                                           partial(self._batch_add_tag_to_mods, selected_mods, tag_config.name))
         else:
             no_tag_action = add_tag_menu.addAction(tr("no_common_tags"))
             no_tag_action.setEnabled(False)
@@ -94,8 +103,8 @@ class ContextMenuMixin:
             for tag_config in enabled_tags:
                 display_name = tr(tag_config.name) if tag_config.name.startswith("tag_") else tag_config.name
                 tag_action = remove_tag_menu.addAction(display_name)
-                tag_action.triggered.connect(
-                    lambda checked, t=tag_config.name, mods=selected_mods: self._batch_remove_tag_from_mods(mods, t))
+                self._bind_mod_menu_action(tag_action, selected_mods,
+                                           partial(self._batch_remove_tag_from_mods, selected_mods, tag_config.name))
         else:
             no_tag_action = remove_tag_menu.addAction(tr("no_common_tags"))
             no_tag_action.setEnabled(False)
@@ -103,14 +112,15 @@ class ContextMenuMixin:
     def _add_color_actions(self, menu: QMenu, selected_mods: List[Mod], is_multi_select: bool):
         color_menu = menu.addMenu(tr("set_color"))
         no_color_action = color_menu.addAction(tr("no_color"))
-        no_color_action.triggered.connect(lambda: self._batch_set_mod_color(selected_mods, None))
+        self._bind_mod_menu_action(no_color_action, selected_mods,
+                                   partial(self._batch_set_mod_color, selected_mods, None))
         color_menu.addSeparator()
         enabled_colors = self.user_config.get_enabled_colors()
         for color_option in enabled_colors:
             display_name = tr(color_option.name_key)
             color_action = color_menu.addAction(display_name)
-            color_action.triggered.connect(
-                lambda checked, c=color_option.color, mods=selected_mods: self._batch_set_mod_color(mods, c))
+            self._bind_mod_menu_action(color_action, selected_mods,
+                                       partial(self._batch_set_mod_color, selected_mods, color_option.color))
 
     def _add_ignore_issue_actions(self, menu: QMenu, selected_mods: List[Mod], is_multi_select: bool):
         ignore_menu = menu.addMenu(tr("ignore_issue"))
@@ -118,16 +128,16 @@ class ContextMenuMixin:
         for issue_status in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
             display_name = tr(EnumExtension.get_issue_label_key(issue_status))
             action = ignore_menu.addAction(display_name)
-            action.triggered.connect(
-                lambda checked, s=issue_status, mods=selected_mods: self._batch_set_ignored_issue(mods, s, True))
+            self._bind_mod_menu_action(action, selected_mods,
+                                       partial(self._batch_set_ignored_issue, selected_mods, issue_status, True))
 
         clear_ignore_menu = menu.addMenu(tr("clear_ignore_issue"))
 
         for issue_status in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
             display_name = tr(EnumExtension.get_issue_label_key(issue_status))
             action = clear_ignore_menu.addAction(display_name)
-            action.triggered.connect(
-                lambda checked, s=issue_status, mods=selected_mods: self._batch_set_ignored_issue(mods, s, False))
+            self._bind_mod_menu_action(action, selected_mods,
+                                       partial(self._batch_set_ignored_issue, selected_mods, issue_status, False))
 
     def _add_copy_actions(self, menu: QMenu, selected_mods: List[Mod], is_multi_select: bool):
         if is_multi_select:
@@ -169,7 +179,7 @@ class ContextMenuMixin:
         open_folder_action = menu.addAction(tr("open_local_folder"))
         open_folder_action.triggered.connect(lambda: ModUIUtils.open_mod_folder(mod))
 
-        if mod.mod_type == ModType.WORKSHOP and mod.workshop_id:
+        if mod.source.is_steam_workshop:
             open_workshop_action = menu.addAction(tr("open_workshop_page"))
             open_workshop_action.triggered.connect(lambda: ModUIUtils.open_workshop_page(mod))
 
@@ -179,99 +189,85 @@ class ContextMenuMixin:
             return
 
         delete_action = menu.addAction(tr("delete_mod"))
-        delete_action.triggered.connect(lambda: self._batch_delete_mods_with_confirm(deletable_mods))
-
-        # steam_mods = [m for m in deletable_mods if m.mod_type == ModType.WORKSHOP and m.workshop_id]
-        # if steam_mods:
-        #     unsubscribe_action = menu.addAction(tr("unsubscribe_and_delete"))
-        #     unsubscribe_action.triggered.connect(lambda: self._batch_unsubscribe_and_delete_mods(deletable_mods))
+        self._bind_mod_menu_action(delete_action, deletable_mods,
+                                   partial(self._batch_delete_mods_with_confirm, deletable_mods))
 
     def _add_plugin_menu_items(self, menu: QMenu, selected_mods: List[Mod]):
-        manager_collection = get_manager_collection()
-        if self.game_adapter:
-            plugin_menu_items = self.game_adapter.get_context_menu_items(selected_mods, manager_collection)
-            if plugin_menu_items:
+        providers = [(None, self.game_adapter)] if self.game_adapter else []
+        providers.extend(get_plugin_loader().get_available_feature_plugins().items())
+        for plugin_id, provider in providers:
+            try:
+                get_items = provider.get_context_menu_items
+                if get_items is PluginBase.get_context_menu_items:
+                    continue
+                items = get_items(copy_mods(selected_mods), self._manager_collection)
+                if not items:
+                    continue
                 menu.addSeparator()
-                for item in plugin_menu_items:
-                    action_id = item.get("action_id", "")
-                    label = item.get("label", "")
-                    enabled = item.get("enabled", True)
+                for item in items:
+                    action_id = item.get("action_id")
+                    label = item.get("label")
+                    if not action_id or not label:
+                        continue
                     action = menu.addAction(label)
-                    action.setEnabled(enabled)
-                    action.triggered.connect(
-                        lambda checked, aid=action_id: self._on_plugin_context_menu_action(aid, selected_mods))
+                    action.setEnabled(item.get("enabled", True))
+                    callback = partial(self._run_plugin_context_action, provider, plugin_id, action_id, selected_mods)
+                    self._bind_mod_menu_action(action, selected_mods, callback)
+            except (Exception, SystemExit):
+                logger.exception("Failed to build context menu for plugin %s", provider.PLUGIN_ID)
 
-        for feature_plugin in get_plugin_loader().get_available_feature_plugins().values():
-            plugin_menu_items = feature_plugin.get_context_menu_items(selected_mods, manager_collection)
-            if plugin_menu_items:
-                menu.addSeparator()
-                for item in plugin_menu_items:
-                    action_id = item.get("action_id", "")
-                    label = item.get("label", "")
-                    enabled = item.get("enabled", True)
-                    action = menu.addAction(label)
-                    action.setEnabled(enabled)
-                    action.triggered.connect(
-                        lambda checked, aid=action_id, fp=feature_plugin: self._on_feature_plugin_context_menu_action(
-                            fp, aid, selected_mods))
+    def _run_plugin_context_action(self, provider, plugin_id: str | None, action_id: str, selected_mods: List[Mod]):
+        if plugin_id is None:
+            if self.game_adapter is not provider:
+                return
+        else:
+            loader = get_plugin_loader()
+            if loader.get_available_feature_plugins().get(plugin_id) is not provider:
+                return
+            token = self._game_session.token
+            warn_plugin_compatibility(self, loader, loader.get_plugin_info(plugin_id))
+            if (not self._context_mods_are_current(token, selected_mods)
+                    or loader.get_available_feature_plugins().get(plugin_id) is not provider):
+                return
+        try:
+            provider.on_mod_list_action(action_id, copy_mods(selected_mods), self._manager_collection)
+        except (Exception, SystemExit) as error:
+            logger.exception("Plugin %s context menu action failed", provider.PLUGIN_ID)
+            key = "plugin.operation_failed" if plugin_id is None else "feature_plugin.operation_failed"
+            ToastManager.show(tr(key).format(e=error))
 
-    def _on_plugin_context_menu_action(self, action_id: str, selected_mods: List):
-        manager_collection = get_manager_collection()
-        if self.game_adapter:
-            self.game_adapter.on_mod_list_action(action_id, selected_mods, manager_collection)
-
-    @staticmethod
-    def _on_feature_plugin_context_menu_action(feature_plugin, action_id: str, selected_mods: List):
-        from core.manager_collection import get_manager_collection
-        manager_collection = get_manager_collection()
-        feature_plugin.on_mod_list_action(action_id, selected_mods, manager_collection)
+    def _refresh_edited_mods(self, mod_ids: set[str]):
+        self._refresh_list_items(mod_ids)
+        if self.info_panel.get_current_mod_id() in mod_ids:
+            self.info_panel.refresh_theme()
 
     def _batch_add_tag_to_mods(self, mods: List[Mod], tag: str):
-        success_count = 0
-        for mod in mods:
-            if self.mod_service.add_tag_to_mod(mod.id, tag):
-                success_count += 1
-
-        if success_count > 0:
-            self._refresh_list_items()
-            current_mod_id = self.info_panel.get_current_mod_id()
-            if current_mod_id in [m.id for m in mods]:
-                self.info_panel.refresh_theme()
+        updated = {mod.id for mod in mods if self.mod_manager.add_tag_to_mod(mod.id, tag)}
+        if updated:
+            self._refresh_edited_mods(updated)
 
             if len(mods) == 1:
                 ToastManager.show(tr("tag_added_success").format(tag, mods[0].display_name))
             else:
-                ToastManager.show(tr("batch_tag_added_success").format(tag, success_count, len(mods)))
+                ToastManager.show(tr("batch_tag_added_success").format(tag, len(updated), len(mods)))
 
     def _batch_remove_tag_from_mods(self, mods: List[Mod], tag: str):
-        success_count = 0
-        for mod in mods:
-            if tag in mod.tags:
-                if self.mod_service.remove_tag_from_mod(mod.id, tag):
-                    success_count += 1
-
-        if success_count > 0:
-            self._refresh_list_items()
-            current_mod_id = self.info_panel.get_current_mod_id()
-            if current_mod_id in [m.id for m in mods]:
-                self.info_panel.refresh_theme()
+        updated = {mod.id for mod in mods if self.mod_manager.remove_tag_from_mod(mod.id, tag)}
+        if updated:
+            self._refresh_edited_mods(updated)
 
             if len(mods) == 1:
                 ToastManager.show(tr("tag_removed_success").format(tag, mods[0].display_name))
             else:
-                ToastManager.show(tr("batch_tag_removed_success").format(tag, success_count, len(mods)))
+                ToastManager.show(tr("batch_tag_removed_success").format(tag, len(updated), len(mods)))
 
     def _batch_set_ignored_issue(self, mods: List[Mod], issue: ModIssueStatus, ignored: bool):
         operations = [(mod.id, issue, ignored) for mod in mods]
-        affected_ids = self.mod_service.batch_set_ignored_issues(operations)
+        affected_ids = self.mod_manager.batch_set_ignored_issues(operations)
 
         if affected_ids:
-            self._refresh_list_items()
-            self._update_disable_list_statistics()
-            self._update_enable_list_statistics()
-            current_mod_id = self.info_panel.get_current_mod_id()
-            if current_mod_id in affected_ids:
-                self.info_panel.refresh_theme()
+            self._refresh_edited_mods(set(affected_ids))
+            self._update_all_list_statistics()
 
             action_text = tr("issue_ignored") if ignored else tr("issue_unignored")
             if len(mods) == 1:
@@ -280,23 +276,16 @@ class ContextMenuMixin:
                 ToastManager.show(tr("batch_issue_ignore_set_success").format(len(affected_ids), action_text))
 
     def _batch_set_mod_color(self, mods: List[Mod], color: Optional[str]):
-        success_count = 0
-        for mod in mods:
-            if self.mod_service.set_mod_color(mod.id, color):
-                success_count += 1
-
-        if success_count > 0:
-            self._refresh_list_items()
-            current_mod_id = self.info_panel.get_current_mod_id()
-            if current_mod_id in [m.id for m in mods]:
-                self.info_panel.refresh_theme()
+        updated = {mod.id for mod in mods if self.mod_manager.set_mod_color(mod.id, color)}
+        if updated:
+            self._refresh_edited_mods(updated)
 
             if len(mods) == 1:
                 color_text = color if color else tr("no_color")
                 ToastManager.show(tr("color_set_success").format(color_text, mods[0].display_name))
             else:
                 color_text = color if color else tr("no_color")
-                ToastManager.show(tr("batch_color_set_success").format(color_text, success_count, len(mods)))
+                ToastManager.show(tr("batch_color_set_success").format(color_text, len(updated), len(mods)))
 
     @staticmethod
     def _copy_mod_color(color: str):
@@ -308,6 +297,7 @@ class ContextMenuMixin:
     def _batch_delete_mods_with_confirm(self, mods: List[Mod]):
         if not mods:
             return
+        token = self._game_session.token
 
         count = len(mods)
         if count == 1:
@@ -326,115 +316,38 @@ class ContextMenuMixin:
             QMessageBox.StandardButton.No
         )
 
-        if reply == QMessageBox.StandardButton.Yes:
-            success_count = 0
-            failed_count = 0
-            deleted_ids: List[str] = []
+        if reply == QMessageBox.StandardButton.Yes and self._context_mods_are_current(token, mods):
+            if (not self._scan_coordinator.is_idle or self._scan_ui_state is not None
+                    or self._scan_render_state is not None):
+                QMessageBox.information(self, tr("info"), tr("scan_mods_loading"))
+                return
+            try:
+                result = self.mod_service.delete_mods(
+                    [mod.id for mod in mods], run_io=lambda task: run_background_task(self, tr("delete_mod"), task),
+                )
+            except OSError as error:
+                QMessageBox.warning(self, tr("error_title"), str(error))
+                return
+            if token != self._game_session.token:
+                return
+            success_count = len(result.affected_mods)
+            failed_count = len(result.errors)
 
-            for mod in mods:
-                result = self.mod_service.delete_mod(mod.id)
-                if result.success:
-                    success_count += 1
-                    deleted_ids.append(mod.id)
-                else:
-                    failed_count += 1
-
-            self._refresh_enabled_list()
-            self._refresh_disabled_list()
-            self._update_status()
-
+            if (change := result.change) is not None:
+                self._refresh_mod_lists(change.enabled_order_changed, change.disabled_order_changed,
+                                        catalog_changed=True)
             if success_count > 0:
                 if count == 1:
                     ToastManager.show(tr("mod_deleted_success").format(mods[0].display_name))
                 else:
                     ToastManager.show(tr("batch_mod_deleted_success").format(success_count))
 
-                from core.event_bus import get_event_bus
-                event_bus = get_event_bus()
-                for mod_id in deleted_ids:
-                    event_bus.emit_mod_deleted(mod_id, source="main_window")
-
             if failed_count > 0:
-                QMessageBox.warning(self, tr("error_title"), tr("batch_mod_delete_partial_failed").format(failed_count))
-
-    def _batch_unsubscribe_and_delete_mods(self, mods: List[Mod]):
-        steam_running = False
-        try:
-            result = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq steam.exe'],
-                                    capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            steam_running = 'steam.exe' in result.stdout.lower()
-        except (subprocess.SubprocessError, OSError, FileNotFoundError) as e:
-            logger.warning(f"Failed to check if Steam is running: {e}")
-
-        if not steam_running:
-            QMessageBox.warning(self, tr("error_title"), tr("steam_not_running"))
-            return
-
-        steam_mods = [m for m in mods if m.mod_type == ModType.WORKSHOP and m.workshop_id]
-        local_mods = [m for m in mods if m.mod_type == ModType.LOCAL]
-
-        count = len(mods)
-        steam_count = len(steam_mods)
-        local_count = len(local_mods)
-
-        if count == 1:
-            message = tr("confirm_unsubscribe_and_delete").format(mods[0].display_name)
-        else:
-            message_parts = []
-            if steam_count > 0:
-                message_parts.append(tr("steam_mods_count").format(steam_count))
-            if local_count > 0:
-                message_parts.append(tr("local_mods_count").format(local_count))
-            message = tr("confirm_batch_unsubscribe_and_delete").format(count, "\n".join(message_parts))
-
-        reply = QMessageBox.question(
-            self,
-            tr("confirm_unsubscribe"),
-            message,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            workshop_ids: Set[str] = set()
-            for mod in steam_mods:
-                if mod.workshop_id:
-                    workshop_ids.add(mod.workshop_id)
-
-            for workshop_id in workshop_ids:
-                unsubscribe_url = f"steam://unsubscribe/{workshop_id}"
-                webbrowser.open(unsubscribe_url)
-
-            success_count = 0
-            failed_count = 0
-            deleted_ids: List[str] = []
-
-            for mod in mods:
-                result = self.mod_service.delete_mod(mod.id)
-                if result.success:
-                    success_count += 1
-                    deleted_ids.append(mod.id)
-                else:
-                    failed_count += 1
-
-            self._refresh_enabled_list()
-            self._refresh_disabled_list()
-            self._update_status()
-
-            if success_count > 0:
-                if count == 1:
-                    ToastManager.show(tr("mod_unsubscribed_success").format(mods[0].display_name))
-                else:
-                    ToastManager.show(tr("batch_mod_deleted_success").format(success_count))
-
-                from core.event_bus import get_event_bus
-                event_bus = get_event_bus()
-                for mod_id in deleted_ids:
-                    event_bus.emit_mod_deleted(mod_id, source="main_window")
-
-            if failed_count > 0:
-                QMessageBox.warning(self, tr("error_title"), tr("batch_mod_delete_partial_failed").format(failed_count))
-
-    def _on_highlight_rules_changed(self, event):
-        self.enabled_list.viewport().update()
-        self.disabled_list.viewport().update()
+                dialog = QMessageBox(QMessageBox.Icon.Warning, tr("error_title"),
+                                      tr("batch_mod_delete_partial_failed").format(failed_count), parent=self)
+                dialog.setTextFormat(Qt.TextFormat.PlainText)
+                dialog.setDetailedText("\n".join(result.errors))
+                try:
+                    dialog.exec()
+                finally:
+                    dialog.deleteLater()

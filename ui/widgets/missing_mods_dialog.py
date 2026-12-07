@@ -1,173 +1,200 @@
+from collections import Counter
 from typing import List, Dict, Optional
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QWidget, QScrollArea, QApplication
+    QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from core.profile_import import ProfileImport
+from yh_mods_manager_sdk import ModSource
+from ..dialogs.validation_list_dialog import ValidationListDialog
 from ..i18n import tr
-from ..styles import get_calculated_font_size, FontSize
+from yh_mods_manager_sdk.ui_enums import PropertyName, ButtonType
+from ..ui_enums import LabelType, ScrollAreaType
+from .choice_table import ChoiceForm, ChoiceOptions, ChoiceRow, ChoiceTable
 
 
-class MissingModsDialog(QDialog):
+_INLINE_REVIEW_LIMIT = 24
+
+
+class MissingModsDialog(ValidationListDialog):
     def __init__(self, missing_mods: List[Dict[str, Optional[str]]], profile_name: str = "", base_font_size: int = 14,
-                 parent=None):
-        super().__init__(parent)
+                 parent=None, *, import_plan: ProfileImport | None = None):
         self._missing_mods = missing_mods
         self._profile_name = profile_name
-        self._base_font_size = base_font_size
-        self._confirmed = False
-        self._setup_ui()
+        self._import_plan = import_plan
+        self._replacement_choices: ChoiceForm | ChoiceTable | None = None
+        super().__init__(base_font_size, parent)
+        self.copy_btn.setVisible(bool(missing_mods))
+        if import_plan:
+            self.resize(840, 530)
 
-    def _setup_ui(self):
-        self.setWindowTitle(tr("missing_mods_title"))
-        self.setMinimumWidth(550)
-        self.setMinimumHeight(400)
+    def _get_config_key(self) -> str:
+        return 'missing_mods_dialog'
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 16, 16, 16)
+    def _get_window_title_key(self) -> str:
+        if self._import_plan:
+            return "profile_replacements_title"
+        return "missing_mods_title"
 
-        self._apply_dialog_style()
-
+    def _get_info_text(self) -> str:
+        if self._import_plan:
+            return tr("profile_replacements_info")
         count = len(self._missing_mods)
         if self._profile_name:
-            info_text = tr("missing_mods_info_with_profile").format(self._profile_name, count)
+            return tr("missing_mods_info_with_profile").format(self._profile_name, count)
+        return tr("missing_mods_info").format(count)
+
+    def _create_content(self, config_key: str) -> QWidget:
+        if self._import_plan:
+            rows, initial = self._replacement_rows()
         else:
-            info_text = tr("missing_mods_info").format(count)
+            rows, initial = [], {}
+        if len(rows) + len(self._missing_mods) <= _INLINE_REVIEW_LIMIT:
+            return self._create_inline_review(rows, initial)
 
-        info_label = QLabel(info_text)
-        info_label.setWordWrap(True)
-        info_label.setProperty("labelType", "validation_info")
-        font = info_label.font()
-        font.setBold(True)
-        font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.BASE))
-        info_label.setFont(font)
-        layout.addWidget(info_label)
+        if rows:
+            self._replacement_choices = ChoiceTable(
+                rows, row_title=tr("profile_replacement_exported", "").strip(),
+                empty_label=tr("profile_replacement_skip"), initial=initial, exclusive=True, parent=self,
+            )
+            if not self._missing_mods:
+                return self._replacement_choices
+        missing = QPlainTextEdit("\n".join(self._missing_lines()), self)
+        missing.setReadOnly(True)
+        missing.setProperty(PropertyName.SCROLL_AREA_TYPE.value, ScrollAreaType.VALIDATION.value)
+        if self._replacement_choices is None:
+            return missing
+        tabs = QTabWidget(self)
+        tabs.addTab(self._replacement_choices, tr("profile_replacements_title"))
+        tabs.addTab(missing, f"{tr('missing_mods_title')} ({len(self._missing_mods)})")
+        return tabs
 
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll_area.setProperty("scrollAreaType", "validation")
+    def _create_inline_review(self, rows, initial):
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setProperty(PropertyName.SCROLL_AREA_TYPE.value, ScrollAreaType.VALIDATION.value)
+        content = QWidget(scroll)
+        layout = QVBoxLayout(content)
+        if rows:
+            self._replacement_choices = ChoiceForm(rows, empty_label=tr("profile_replacement_skip"),
+                                                   initial=initial, parent=content)
+            layout.addWidget(self._replacement_choices)
+            if self._missing_mods:
+                layout.addWidget(QLabel(tr("missing_mods_title"), content))
+        for name, details in self._missing_details():
+            for text, label_type in ((name, LabelType.MISSING_MOD_NAME), (details, LabelType.MISSING_MOD_DETAIL)):
+                label = QLabel(text, content)
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setWordWrap(True)
+                label.setProperty(PropertyName.LABEL_TYPE.value, label_type.value)
+                layout.addWidget(label)
+            layout.addSpacing(6)
+        layout.addStretch()
+        scroll.setWidget(content)
+        return scroll
 
-        scroll_content = QWidget()
-        scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(8, 8, 8, 8)
-        scroll_layout.setSpacing(4)
+    def _replacement_rows(self) -> tuple[list[ChoiceRow], dict[str, str]]:
+        plan = self._import_plan
+        # The import plan reuses each candidate group across matching missing entries.
+        group_sizes = Counter(map(id, plan.replacements.values()))
+        groups = {id(replacement): replacement for replacement in plan.replacements.values()}
+        options_by_group = {}
+        candidate_counts = Counter()
+        for key, replacement in groups.items():
+            options = ChoiceOptions.from_entries((mod.id, self._describe_reference(
+                mod.to_reference(), show_identity=not replacement.same_identity, candidate=True,
+            )) for mod in replacement.candidates)
+            options_by_group[key] = options
+            candidate_counts.update(dict.fromkeys(options.rows_by_id, group_sizes[key]))
 
-        for mod_info in self._missing_mods:
-            mod_id = mod_info.get('id', '')
-            name = mod_info.get('name', mod_id or 'Unknown')
-            workshop_id = mod_info.get('workshop_id')
+        rows = []
+        initial = {}
+        for mod_id, replacement in plan.replacements.items():
+            reference = plan.profile.mod_references[mod_id]
+            match_key = ("profile_replacement_identity_match" if replacement.same_identity
+                         else "profile_replacement_id_match")
+            description = self._describe_reference(reference, show_identity=not replacement.same_identity)
+            rows.append(ChoiceRow(mod_id, f"{description} · {tr(match_key)}", options_by_group[id(replacement)]))
+            if (replacement.same_identity and len(replacement.candidates) == 1
+                    and candidate_counts[replacement.candidates[0].id] == 1):
+                initial[mod_id] = replacement.candidates[0].id
+        return rows, initial
 
-            detail_parts = [f"ID: {mod_id}"]
-            if workshop_id:
-                detail_parts.append(f"Workshop: {workshop_id}")
-            detail_text = " | ".join(detail_parts)
+    @staticmethod
+    def _describe_reference(reference: dict, *, show_identity: bool, candidate: bool = False) -> str:
+        name = reference.get("name") or reference.get("original_id") or reference["id"]
+        source = ModSource.from_dict(reference["source"])
+        source_type = {
+            "local": tr("mod_type_local"),
+            "workshop": tr("mod_type_workshop"),
+            "builtin": tr("source_builtin"),
+        }.get(source.type, source.type)
+        provenance = " / ".join(value for value in (source_type, source.provider, source.item_id) if value)
+        version = reference.get("version")
+        version_text = version if isinstance(version, str) and version.strip() else tr("unknown")
+        details = [provenance, f"{tr('info_version')} {version_text}"]
+        if show_identity:
+            details.append(" / ".join(reference["identity"]["key"]))
+        if candidate:
+            details.append(str(name))
+        else:
+            details.insert(0, str(name))
+        return " · ".join(details)
 
-            mod_widget = QWidget()
-            mod_layout = QVBoxLayout(mod_widget)
-            mod_layout.setContentsMargins(0, 0, 0, 0)
-            mod_layout.setSpacing(2)
+    def selected_replacements(self) -> dict[str, str]:
+        return self._replacement_choices.selections() if self._replacement_choices is not None else {}
 
-            name_layout = QHBoxLayout()
-            name_layout.setContentsMargins(12, 0, 0, 0)
-            name_layout.setSpacing(4)
-
-            bullet_label = QLabel("•")
-            bullet_label.setProperty("labelType", "missing_mod_bullet")
-            name_layout.addWidget(bullet_label)
-
-            name_label = QLabel(name)
-            name_label.setProperty("labelType", "missing_mod_name")
-            name_layout.addWidget(name_label, 1)
-
-            mod_layout.addLayout(name_layout)
-
-            detail_label = QLabel(detail_text)
-            detail_label.setProperty("labelType", "missing_mod_detail")
-            detail_label.setContentsMargins(24, 0, 0, 0)
-            mod_layout.addWidget(detail_label)
-
-            mod_widget.setProperty("widgetType", "missing_mod_item")
-            scroll_layout.addWidget(mod_widget)
-
-        scroll_layout.addStretch()
-        scroll_area.setWidget(scroll_content)
-        layout.addWidget(scroll_area)
-
-        copy_layout = QHBoxLayout()
-        copy_layout.addStretch()
-
-        self.copy_btn = QPushButton(tr("copy_missing_mods"))
-        self.copy_btn.setProperty("buttonType", "standard")
-        self.copy_btn.clicked.connect(self._copy_missing_mods)
-        copy_layout.addWidget(self.copy_btn)
-
-        layout.addLayout(copy_layout)
-
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-
-        self.cancel_btn = QPushButton(tr("cancel"))
-        self.cancel_btn.setProperty("buttonType", "standard")
-        self.cancel_btn.clicked.connect(self.reject)
-        btn_layout.addWidget(self.cancel_btn)
-
-        self.confirm_btn = QPushButton(tr("continue_import"))
-        self.confirm_btn.setProperty("buttonType", "accent")
-        self.confirm_btn.clicked.connect(self._on_confirm)
-        btn_layout.addWidget(self.confirm_btn)
-
-        layout.addLayout(btn_layout)
-
-    def _apply_dialog_style(self):
-        self.setProperty("dialogType", "validation")
-
-    def _copy_missing_mods(self):
-        lines = [tr("missing_mods_copy_header")]
+    def _missing_details(self):
         for mod_info in self._missing_mods:
             display_name = mod_info.get('display_name', mod_info.get('id', 'Unknown'))
             mod_id = mod_info.get('id', '')
-            workshop_id = mod_info.get('workshop_id')
+            source = ModSource.from_dict(mod_info['source']) if mod_info.get('source') else None
 
-            if workshop_id:
-                lines.append(f"• {display_name} | ID: {mod_id} | Workshop: {workshop_id}")
+            if source:
+                provenance = " / ".join(value for value in
+                                        (source.type, source.provider, source.item_id) if value)
+                yield display_name, f"ID: {mod_id} | {provenance}"
             else:
-                lines.append(f"• {display_name} | ID: {mod_id}")
+                yield display_name, f"ID: {mod_id}"
 
-        text = "\n".join(lines)
-        clipboard = QApplication.clipboard()
-        clipboard.setText(text)
+    def _missing_lines(self):
+        return (f"• {name} | {details}" for name, details in self._missing_details())
 
-        self.copy_btn.setText(tr("copied"))
-        self.copy_btn.setProperty("buttonType", "copied")
-        self.copy_btn.style().unpolish(self.copy_btn)
-        self.copy_btn.style().polish(self.copy_btn)
+    def _get_copy_text(self) -> str:
+        return "\n".join([tr("missing_mods_copy_header"), *self._missing_lines()])
 
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(1500, self._reset_copy_button)
+    def _get_copy_button_text(self) -> str:
+        return "copy_missing_mods"
 
-    def _reset_copy_button(self):
-        self.copy_btn.setText(tr("copy_missing_mods"))
-        self.copy_btn.setProperty("buttonType", "standard")
-        self.copy_btn.style().unpolish(self.copy_btn)
-        self.copy_btn.style().polish(self.copy_btn)
+    def _get_reset_copy_button_text(self) -> str:
+        return "copy_missing_mods"
 
-    def _on_confirm(self):
-        self._confirmed = True
-        self.accept()
+    def _create_action_buttons(self, btn_layout: QHBoxLayout):
+        btn_layout.addStretch()
 
-    def is_confirmed(self) -> bool:
-        return self._confirmed
+        cancel_btn = QPushButton(tr("cancel"))
+        cancel_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(cancel_btn)
+
+        confirm_btn = QPushButton(tr("continue_import"))
+        confirm_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.ACCENT.value)
+        confirm_btn.clicked.connect(self.accept)
+        btn_layout.addWidget(confirm_btn)
 
     @staticmethod
-    def check_and_show(missing_mods: List[Dict[str, Optional[str]]], profile_name: str = "", base_font_size: int = 14,
-                       parent=None) -> bool:
-        if not missing_mods:
-            return True
-
-        dialog = MissingModsDialog(missing_mods, profile_name, base_font_size, parent)
-        result = dialog.exec()
-        return result == QDialog.DialogCode.Accepted
+    def review_profile_import(plan: ProfileImport, profile_name: str, base_font_size: int,
+                              parent=None) -> dict[str, str] | None:
+        if not plan.missing_mods and not plan.replacements:
+            return {}
+        dialog = MissingModsDialog(plan.missing_mods, profile_name, base_font_size, parent,
+                                   import_plan=plan if plan.replacements else None)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return dialog.selected_replacements()
+            return None
+        finally:
+            dialog.deleteLater()

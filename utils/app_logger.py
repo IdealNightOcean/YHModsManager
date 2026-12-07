@@ -6,11 +6,14 @@
 
 import json
 import logging
+import re
 import sys
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional, Dict, Any
+
+from .file_utils import FileUtils
 
 LOG_CONFIG_FILENAME = "log_config.json"
 
@@ -62,15 +65,22 @@ class AppLogger:
         self._log_dir = Path(log_dir)
 
     def _load_config(self) -> Dict[str, Any]:
+        config = DEFAULT_LOG_CONFIG.copy()
         config_path = self._get_config_path()
         if config_path.exists():
             try:
                 with open(config_path, "r", encoding="utf-8") as f:
                     user_config = json.load(f)
-                    return {**DEFAULT_LOG_CONFIG, **user_config}
+                if isinstance(user_config, dict):
+                    for key, default in DEFAULT_LOG_CONFIG.items():
+                        value = user_config.get(key)
+                        if type(value) is type(default):
+                            config[key] = value
             except Exception:
                 pass
-        return DEFAULT_LOG_CONFIG.copy()
+        if config["max_days"] < 0:
+            config["max_days"] = DEFAULT_LOG_CONFIG["max_days"]
+        return config
 
     def _get_config_path(self) -> Path:
         if self._app_dir:
@@ -97,7 +107,10 @@ class AppLogger:
 
         log_format = self._config.get("format", DEFAULT_LOG_CONFIG["format"])
         date_format = self._config.get("date_format", DEFAULT_LOG_CONFIG["date_format"])
-        formatter = logging.Formatter(log_format, datefmt=date_format)
+        try:
+            formatter = logging.Formatter(log_format, datefmt=date_format)
+        except (TypeError, ValueError):
+            formatter = logging.Formatter(DEFAULT_LOG_CONFIG["format"], datefmt=date_format)
 
         if self._config.get("file_enabled", True):
             self._setup_file_handler(formatter)
@@ -124,9 +137,13 @@ class AppLogger:
 
     def _setup_file_handler(self, formatter: logging.Formatter):
         try:
+            if not FileUtils.is_unredirected(self.log_dir):
+                return
             self.log_dir.mkdir(parents=True, exist_ok=True)
 
             log_file = self.log_dir / self.LOG_FILENAME
+            if FileUtils.is_link(log_file) or (log_file.exists() and log_file.stat().st_nlink > 1):
+                return
 
             self._file_handler = TimedRotatingFileHandler(
                 log_file,
@@ -192,9 +209,11 @@ class AppLogger:
         removed_count = 0
         try:
             max_days = self._config.get("max_days", 30)
+            if max_days <= 0:
+                return 0
             cutoff_time = datetime.now().timestamp() - (max_days * 24 * 60 * 60)
 
-            for log_file in self.log_dir.glob("*.log*"):
+            for log_file in self.get_log_files():
                 if log_file.stat().st_mtime < cutoff_time:
                     log_file.unlink()
                     removed_count += 1
@@ -205,11 +224,13 @@ class AppLogger:
         return removed_count
 
     def get_log_files(self) -> list:
-        if not self.log_dir.exists():
+        if not self.log_dir.is_dir() or not FileUtils.is_unredirected(self.log_dir):
             return []
 
+        owned_name = re.compile(rf"{re.escape(self.LOG_FILENAME)}(?:\.\d{{4}}-\d{{2}}-\d{{2}})?")
         return sorted(
-            self.log_dir.glob("*.log*"),
+            (path for path in self.log_dir.glob(f"{self.LOG_FILENAME}*")
+             if owned_name.fullmatch(path.name) and not FileUtils.is_link(path) and path.is_file()),
             key=lambda p: p.stat().st_mtime,
             reverse=True
         )

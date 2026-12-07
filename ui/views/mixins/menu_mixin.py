@@ -4,10 +4,11 @@ from typing import Dict
 from PyQt6.QtGui import QAction, QActionGroup
 from PyQt6.QtWidgets import QMenu
 
-from core.manager_collection import get_manager_collection
-from plugin_system import get_plugin_loader
+from plugin_system.plugin_loader import get_plugin_loader
 from ui.i18n import tr
+from ui.plugin_compatibility import warn_plugin_compatibility
 from ui.toast_widget import ToastManager
+from yh_mods_manager_sdk import GameSettingChoice
 
 logger = logging.getLogger(__name__)
 
@@ -19,13 +20,12 @@ class MenuMixin:
     def _create_menu_bar(self):
         menubar = self.menuBar()
 
-        self._game_action = None
-
         game_settings_action = QAction(tr("game_settings"), self)
         game_settings_action.triggered.connect(self._select_game_dir_path)
         menubar.addAction(game_settings_action)
 
-        self._create_game_menu(menubar)
+        self._game_menu = menubar.addMenu("")
+        self._refresh_game_menu()
 
         profile_menu = menubar.addMenu(tr("menu_profile"))
         new_profile_action = QAction(tr("new_profile"), self)
@@ -35,15 +35,24 @@ class MenuMixin:
         save_profile_action = QAction(tr("save_profile"), self)
         save_profile_action.triggered.connect(self._save_current_profile)
         profile_menu.addAction(save_profile_action)
+        profile_menu.addAction(tr("profile_compare"), self._compare_saved_profile)
+        profile_menu.addAction(tr("profile_history"), self._restore_profile_checkpoint)
+        profile_menu.addAction(tr("profile_sort_undo"), self._undo_simple_sort)
         profile_menu.addSeparator()
 
         export_action = QAction(tr("export_profile"), self)
-        export_action.triggered.connect(self._export_profile)
+        export_action.triggered.connect(lambda: self._export_profile())
         profile_menu.addAction(export_action)
+        self._profile_export_action = QAction(self)
+        self._profile_export_action.triggered.connect(lambda: self._export_profile(self._profile_export))
+        profile_menu.addAction(self._profile_export_action)
 
         import_action = QAction(tr("import_profile"), self)
-        import_action.triggered.connect(self._import_profile)
+        import_action.triggered.connect(lambda: self._import_profile())
         profile_menu.addAction(import_action)
+        self._profile_import_action = QAction(self)
+        self._profile_import_action.triggered.connect(lambda: self._import_profile(self._profile_import))
+        profile_menu.addAction(self._profile_import_action)
         profile_menu.addSeparator()
 
         export_metadata_action = QAction(tr("export_mod_metadata"), self)
@@ -58,6 +67,9 @@ class MenuMixin:
         self.import_from_save_action = QAction(tr("import_from_save"), self)
         self.import_from_save_action.triggered.connect(self._import_from_save)
         profile_menu.addAction(self.import_from_save_action)
+
+        profile_menu.addSeparator()
+        profile_menu.addAction(tr("manager_backup_export"), self._export_manager_backup)
 
         self._plugin_menu = menubar.addMenu(tr("game_plugins"))
         self._plugin_menu_actions: Dict[str, QAction] = {}
@@ -81,79 +93,36 @@ class MenuMixin:
         self._refresh_plugin_menu()
         self._refresh_feature_plugins_menu()
 
-    def _create_game_menu(self, menubar):
-        loader = get_plugin_loader()
-        available_games = loader.get_available_plugins()
-
-        current_game_id = ""
-        current_game_name = ""
-        if self.game_adapter:
-            current_game_id = self.game_adapter.game_id
-            game_info = self.game_adapter.get_game_info()
-            default_name = game_info.default_name if game_info else current_game_id
-            if self.config_manager:
-                current_game_name = self.config_manager.get_game_display_name(current_game_id, default_name)
-            else:
-                current_game_name = default_name
-
-        if len(available_games) <= 1:
-            self._game_action = menubar.addAction(current_game_name if current_game_name else tr("switch_game"))
-            self._game_action.setEnabled(False)
-            return
-
-        self._game_menu = menubar.addMenu(current_game_name if current_game_name else tr("switch_game"))
-        self._game_action_group = None
-        self._refresh_game_menu()
-
     def _refresh_game_menu(self):
         loader = get_plugin_loader()
-        available_games = loader.get_available_plugins()
-
-        current_game_id = ""
-        current_game_name = ""
-        if self.game_adapter:
-            current_game_id = self.game_adapter.game_id
-            game_info = self.game_adapter.get_game_info()
-            default_name = game_info.default_name if game_info else current_game_id
-            if self.config_manager:
-                current_game_name = self.config_manager.get_game_display_name(current_game_id, default_name)
-            else:
-                current_game_name = default_name
-
-        if len(available_games) <= 1:
-            if self._game_action:
-                self._game_action.setText(current_game_name if current_game_name else tr("switch_game"))
-            return
-
-        self._game_menu.setTitle(current_game_name if current_game_name else tr("switch_game"))
+        active_adapter = self.game_adapter
+        active_name = self._game_display_name(active_adapter) if active_adapter is not None else ""
+        self._game_menu.setTitle(active_name or tr("switch_game"))
         self._game_menu.clear()
+        for plugin_id in loader.get_available_game_plugins():
+            adapter = loader.get_adapter(plugin_id)
+            if adapter is None:
+                continue
+            selected = adapter is active_adapter
+            action = self._game_menu.addAction(active_name if selected else self._game_display_name(adapter))
+            action.setCheckable(True)
+            action.setChecked(selected)
+            action.triggered.connect(
+                lambda checked, item=action, target=plugin_id, active=selected:
+                self._select_game_from_menu(item, target, active)
+            )
+        self._game_menu.setEnabled(len(self._game_menu.actions()) > 1)
 
-        if not available_games:
-            no_games_action = self._game_menu.addAction(tr("no_available_tags"))
-            no_games_action.setEnabled(False)
-            return
-
-        self._game_action_group = QActionGroup(self)
-        self._game_action_group.setExclusive(True)
-
-        for game_id in available_games:
-            adapter = loader.get_adapter(game_id)
-            if adapter:
-                game_info = adapter.get_game_info()
-                default_name = game_info.default_name if game_info else game_id
-                if self.config_manager:
-                    display_name = self.config_manager.get_game_display_name(game_id, default_name)
-                else:
-                    display_name = default_name
-                game_action = self._game_menu.addAction(display_name)
-                game_action.setCheckable(True)
-                game_action.setChecked(game_id == current_game_id)
-                game_action.setActionGroup(self._game_action_group)
-                game_action.triggered.connect(lambda checked, gid=game_id: self._switch_game(gid))
+    def _select_game_from_menu(self, action: QAction, plugin_id: str, selected: bool):
+        action.setChecked(selected)
+        self._switch_game(plugin_id)
 
     def _refresh_plugin_menu(self):
         self._plugin_menu.clear()
         self._plugin_menu_actions.clear()
+        managers = self._manager_collection
+        self._profile_export = self._refresh_profile_action(self._profile_export_action, "get_profile_export", managers)
+        self._profile_import = self._refresh_profile_action(self._profile_import_action, "get_profile_import", managers)
 
         if not self.game_adapter:
             no_plugin_action = self._plugin_menu.addAction(tr("no_plugin_loaded"))
@@ -161,60 +130,116 @@ class MenuMixin:
             return
 
         try:
-            menu_items = self.game_adapter.get_menu_items()
-        except Exception as e:
-            logger.error(f"Failed to get plugin menu items: {e}")
-            menu_items = []
+            for choice in self.game_adapter.get_game_setting_choices(managers):
+                self._add_game_setting_menu(choice)
+        except Exception:
+            logger.exception("Failed to load the game plugin's setting choices")
 
-        if not menu_items:
+        try:
+            for item in self.game_adapter.get_menu_items():
+                self._add_plugin_menu_item(self._plugin_menu, item)
+        except (Exception, SystemExit):
+            logger.exception("Failed to load game plugin menu items")
+
+        if self._plugin_menu.isEmpty():
             no_menu_action = self._plugin_menu.addAction(tr("no_plugin_menu"))
             no_menu_action.setEnabled(False)
-            return
 
-        for item in menu_items:
-            self._add_plugin_menu_item(self._plugin_menu, item)
+    def _refresh_profile_action(self, action: QAction, method: str, managers):
+        option = None
+        if self.game_adapter:
+            try:
+                option = getattr(self.game_adapter, method)(managers)
+            except Exception:
+                logger.exception("Failed to load the game plugin's %s", method)
+        action.setVisible(option is not None)
+        if option is not None:
+            action.setText(option.title)
+        return option
 
-    def _add_plugin_menu_item(self, parent_menu: QMenu, item):
+    def _add_game_setting_menu(self, choice: GameSettingChoice):
+        submenu = self._plugin_menu.addMenu(choice.title)
+        group = QActionGroup(submenu)
+        options = {}
+        for value, title in choice.options:
+            action = submenu.addAction(title)
+            action.setCheckable(True)
+            action.setData(value)
+            group.addAction(action)
+            options[value] = action
+
+        def refresh_selection():
+            value = self.config_manager.get_game_setting(choice.key, choice.default)
+            selected = options.get(value) if isinstance(value, str) else None
+            (selected or options[choice.default]).setChecked(True)
+
+        def save_selection(action):
+            if not self._save_game_setting_choices({choice.key: action.data()}):
+                refresh_selection()
+
+        refresh_selection()
+        submenu.aboutToShow.connect(refresh_selection)
+        group.triggered.connect(save_selection)
+
+    def _add_plugin_menu_item(self, parent_menu: QMenu, item, plugin_id: str = None, *, record_actions: bool = True):
+        """通用菜单项递归构建方法
+
+        Args:
+            parent_menu: 父菜单
+            item: 菜单项数据
+            plugin_id: 功能插件ID，为None时表示游戏插件
+        """
         if item.separator_before:
             parent_menu.addSeparator()
 
         if item.submenu_items:
             submenu = parent_menu.addMenu(item.label)
             for sub_item in item.submenu_items:
-                self._add_plugin_menu_item(submenu, sub_item)
+                self._add_plugin_menu_item(submenu, sub_item, plugin_id, record_actions=record_actions)
         else:
-            action = QAction(item.label, self)
+            action = QAction(item.label, parent_menu)
             action.setEnabled(item.enabled)
             if item.shortcut:
                 action.setShortcut(item.shortcut)
 
             action_id = item.action_id or item.id
-            action.triggered.connect(lambda checked, aid=action_id: self._on_plugin_menu_action(aid))
+            if plugin_id:
+                action.triggered.connect(
+                    lambda checked, aid=action_id, pid=plugin_id: self._on_feature_plugin_menu_action(pid, aid))
+                if record_actions:
+                    self._feature_plugin_menu_actions[action_id] = action
+            else:
+                action.triggered.connect(lambda checked, aid=action_id: self._on_plugin_menu_action(aid))
+                if record_actions:
+                    self._plugin_menu_actions[action_id] = action
 
             parent_menu.addAction(action)
-            self._plugin_menu_actions[action_id] = action
 
     def _on_plugin_menu_action(self, action_id: str):
         if not self.game_adapter:
             return
 
-        manager_collection = get_manager_collection()
-
+        token = self._game_session.token
         try:
-            result = self.game_adapter.on_menu_action(action_id, manager_collection)
-        except Exception as e:
-            logger.error(f"Plugin menu action failed: {e}")
-            ToastManager.show(f"插件操作失败: {e}")
+            result = self.game_adapter.on_menu_action(action_id, self._manager_collection)
+            if result is None:
+                return
+            refresh_mods = result.data.get("refresh_mods")
+            refresh_profiles = result.data.get("refresh_profiles")
+            message = result.message
+        except (Exception, SystemExit) as error:
+            logger.exception("Game plugin menu action failed")
+            ToastManager.show(tr("plugin.operation_failed").format(e=error))
             return
 
-        if result:
-
-            if result.data.get("refresh_mods"):
-                self._scan_mods()
-            if result.data.get("refresh_profiles"):
-                self._refresh_profile_combo()
-            if result.message:
-                ToastManager.show(result.message)
+        if token != self._game_session.token:
+            return
+        if refresh_mods:
+            self._scan_mods()
+        if refresh_profiles:
+            self._refresh_profile_combo()
+        if message:
+            ToastManager.show(str(message))
 
     def _refresh_feature_plugins_menu(self):
         self._tools_menu.clear()
@@ -229,33 +254,12 @@ class MenuMixin:
             return
 
         for plugin_id, feature_plugin in feature_plugins.items():
-            if not feature_plugin.is_initialized():
-                continue
-
-            menu_items = feature_plugin.get_menu_items()
-            for item in menu_items:
-                self._add_feature_plugin_menu_item(self._tools_menu, item, plugin_id)
-
-    def _add_feature_plugin_menu_item(self, parent_menu: QMenu, item, plugin_id: str):
-        if item.separator_before:
-            parent_menu.addSeparator()
-
-        if item.submenu_items:
-            submenu = parent_menu.addMenu(item.label)
-            for sub_item in item.submenu_items:
-                self._add_feature_plugin_menu_item(submenu, sub_item, plugin_id)
-        else:
-            action = QAction(item.label, self)
-            action.setEnabled(item.enabled)
-            if item.shortcut:
-                action.setShortcut(item.shortcut)
-
-            action_id = item.action_id or item.id
-            action.triggered.connect(
-                lambda checked, aid=action_id, pid=plugin_id: self._on_feature_plugin_menu_action(pid, aid))
-
-            parent_menu.addAction(action)
-            self._feature_plugin_menu_actions[action_id] = action
+            try:
+                if feature_plugin.is_initialized():
+                    for item in feature_plugin.get_menu_items():
+                        self._add_plugin_menu_item(self._tools_menu, item, plugin_id)
+            except (Exception, SystemExit):
+                logger.exception("Failed to load menu items for feature plugin %s", plugin_id)
 
     def _on_feature_plugin_menu_action(self, plugin_id: str, action_id: str):
         loader = get_plugin_loader()
@@ -264,20 +268,29 @@ class MenuMixin:
         if not feature_plugin:
             return
 
-        manager_collection = get_manager_collection()
-
-        try:
-            result = feature_plugin.on_menu_action(action_id, manager_collection)
-        except Exception as e:
-            logger.error(f"Feature plugin menu action failed: {e}")
-            ToastManager.show(f"功能插件操作失败: {e}")
+        token = self._game_session.token
+        warn_plugin_compatibility(self, loader, loader.get_plugin_info(plugin_id))
+        if (token != self._game_session.token
+                or loader.get_available_feature_plugins().get(plugin_id) is not feature_plugin):
             return
 
-        if result:
-            if result.data.get("message"):
-                ToastManager.show(result.data.get("message"))
-            if result.success and result.data.get("refresh_ui"):
-                self._refresh_feature_plugins_menu()
+        try:
+            result = feature_plugin.on_menu_action(action_id, self._manager_collection)
+            if result is None:
+                return
+            message = result.data.get("message") or result.message
+            refresh = result.success and result.data.get("refresh_ui")
+        except (Exception, SystemExit) as error:
+            logger.exception("Feature plugin menu action failed for %s", plugin_id)
+            ToastManager.show(tr("feature_plugin.operation_failed").format(e=error))
+            return
+
+        if token != self._game_session.token:
+            return
+        if message:
+            ToastManager.show(str(message))
+        if refresh:
+            self._refresh_feature_plugins_menu()
 
     def _show_search_tags(self):
         from ui.dialogs.search_tags_dialog import SearchTagsDialog
@@ -292,5 +305,8 @@ class MenuMixin:
 
     def _show_changelog(self):
         from ui.dialogs.update_dialog import ChangelogDialog
-        dialog = ChangelogDialog(self, self.base_font_size)
-        dialog.exec()
+        dialog = ChangelogDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()

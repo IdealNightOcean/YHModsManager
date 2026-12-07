@@ -1,220 +1,328 @@
 from collections import defaultdict, deque
-from typing import List, Dict, Set, Tuple
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from functools import cache
+from heapq import heapify, heappop, heappush
+from typing import List, Dict, Tuple, Literal
 
 from yh_mods_manager_sdk import Mod
-from yh_mods_manager_sdk.enum_types import ModType, ModIssueStatus
-from ui.i18n import tr
+from .dependency_conflicts import ConflictPairs
 from .id_comparer import IdComparer
+from .mod_types import LoadOrderViolation
+
+
+class DependencyCycleError(ValueError):
+    def __init__(self, cycle_path: List[str]):
+        self.cycle_path = cycle_path
+        super().__init__(f"Circular dependency: {' -> '.join(cycle_path)}")
+
+
+@dataclass(frozen=True)
+class DependencyRepair:
+    order: list[str]
+    choices: dict[str, tuple[str, ...]]
+    missing: dict[str, list[str]]
+    conflicts: ConflictPairs | None = None
 
 
 class DependencyResolver:
     def __init__(self, mods: List[Mod], id_comparer: IdComparer):
         self.mods = {mod.id: mod for mod in mods}
         self.id_comparer = id_comparer
-        self.graph: Dict[str, Set[str]] = defaultdict(set)
-        self.reverse_graph: Dict[str, Set[str]] = defaultdict(set)
-        self.in_degree: Dict[str, int] = defaultdict(int)
+        self._dependents_by_reference: dict[str, set[str]] = defaultdict(set)
+        for mod in self.mods.values():
+            for reference in mod.depended_modules:
+                self._dependents_by_reference[id_comparer.normalize_id(reference)].add(mod.id)
 
-    def _resolve_original_id_to_mod_id(self, original_id: str, enabled_set: Set[str]) -> str:
-        """将原始ID解析为软件内部ID
-        
-        优先级：
-        1. 已启用的mod中匹配原始ID
-        2. 否则返回第一个匹配的mod
-        3. 完全匹配则返回原始ID本身
-        """
-        result = self.id_comparer.resolve_original_id(original_id, enabled_set)
-        return result if result else original_id
+    def _enabled_reference_matches(self, reference: str, enabled_ids: set[str]) -> Iterator[str]:
+        # Game references follow the adapter's case rules. Resolved catalog IDs are exact.
+        return (mod_id for mod_id in self.id_comparer.iter_reference_matches(reference)
+                if mod_id in enabled_ids)
 
-    def _get_enabled_mod_ids_by_original_id(self, original_id: str, enabled_set: Set[str]) -> List[str]:
-        """根据原始ID获取所有已启用的mod ID"""
-        return self.id_comparer.get_all_mod_ids_by_original_id(original_id, enabled_set)
+    def _reference_lookup(self, enabled_ids: set[str] | None) -> Callable[[str], tuple[str, ...]]:
+        @cache
+        def matches(normalized_reference: str) -> tuple[str, ...]:
+            if enabled_ids is None:
+                return tuple(self.id_comparer.iter_reference_matches(normalized_reference))
+            return tuple(self._enabled_reference_matches(normalized_reference, enabled_ids))
 
-    def _build_topological_graph(self, enabled_mods: List[str]) -> Tuple[bool, List[str], Dict[str, List[str]]]:
-        """构建拓扑图
+        return matches
 
-        Returns:
-            Tuple[has_cycle, cycle_path, missing_deps_map]
-            missing_deps_map: {mod_id: [missing_dep_original_ids]}
-        """
-        self.graph.clear()
-        self.reverse_graph.clear()
-        self.in_degree.clear()
+    def get_required_dependents(self, mod_ids: Iterable[str]) -> set[str]:
+        references = {self.id_comparer.normalize_id(reference)
+                      for mod_id in mod_ids if (mod := self.mods.get(mod_id)) is not None
+                      for reference in mod.reference_ids}
+        dependents = set()
+        for reference in references:
+            dependents.update(self._dependents_by_reference.get(reference, ()))
+        return dependents
 
-        enabled_set = set(enabled_mods)
+    def get_required_dependencies(self, mod_id: str, enabled_ids: set[str] | None = None) -> list[str]:
+        _, dependencies = next(self.iter_required_dependencies((mod_id,), enabled_ids))
+        return dependencies
+
+    def iter_required_dependencies(
+        self, mod_ids: Iterable[str], enabled_ids: set[str] | None,
+    ) -> Iterator[tuple[str, list[str]]]:
+        """Reuse candidate lookups for this pass over the supplied Mod IDs."""
+        matches = self._reference_lookup(enabled_ids)
+        normalize = self.id_comparer.normalize_id
+        for mod_id in mod_ids:
+            mod = self.mods.get(mod_id)
+            references = dict.fromkeys(map(normalize, mod.depended_modules)) if mod is not None else ()
+            dependencies = dict.fromkeys(target for reference in references for target in matches(reference))
+            yield mod_id, list(dependencies)
+
+    @staticmethod
+    def _iter_constraints(mod: Mod) -> Iterator[tuple[str, Literal["before", "after"], bool]]:
+        groups = ((mod.depended_modules, "after", True),
+                  (mod.load_before, "before", False),
+                  (mod.load_after, "after", False))
+        for references, relation, required in groups:
+            for reference in references:
+                yield reference, relation, required
+
+    def _build_topological_graph(self, enabled_mods: List[str]):
+        positions = {mod_id: index for index, mod_id in enumerate(enabled_mods)}
+        if len(positions) != len(enabled_mods):
+            raise ValueError("Invalid enabled Mod order")
         missing_deps: Dict[str, List[str]] = {}
+        graph: list[set[int]] = [set() for _ in enabled_mods]
+        in_degree = [0] * len(enabled_mods)
+        references: dict[tuple[str, str], int | None] = {}
 
-        for mod_id in enabled_mods:
-            self.graph[mod_id] = set()
-            self.in_degree[mod_id] = 0
+        def add_edge(before: int, after: int):
+            if after not in graph[before]:
+                graph[before].add(after)
+                in_degree[after] += 1
 
-        for mod_id in enabled_mods:
+        for index, mod_id in enumerate(enabled_mods):
             mod = self.mods.get(mod_id)
             if not mod:
                 continue
 
-            for dep_original_id in mod.depended_modules:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(dep_original_id, enabled_set)
-                if matched_mod_ids:
-                    for dep_id in matched_mod_ids:
-                        if mod_id not in self.graph[dep_id] and dep_id not in self.graph[mod_id]:
-                            self.graph[dep_id].add(mod_id)
-                            self.reverse_graph[mod_id].add(dep_id)
-                            self.in_degree[mod_id] += 1
-                elif not self.id_comparer.has_original_id(dep_original_id):
-                    missing_deps.setdefault(mod_id, []).append(dep_original_id)
+            for reference, relation, required in self._iter_constraints(mod):
+                key = (self.id_comparer.normalize_id(reference), relation)
+                if key not in references:
+                    candidates = [positions[target_id] for target_id in self.id_comparer.iter_reference_matches(reference)
+                                  if target_id in positions]
+                    target = candidates[0] if candidates else None
+                    if len(candidates) > 1:
+                        # One shared vertex represents all candidates for this direction.
+                        target = len(graph)
+                        graph.append(set())
+                        in_degree.append(0)
+                        for candidate in candidates:
+                            if relation == "before":
+                                add_edge(target, candidate)
+                            else:
+                                add_edge(candidate, target)
+                    references[key] = target
 
-            for before_original_id in mod.load_before:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(before_original_id, enabled_set)
-                for before_id in matched_mod_ids:
-                    if before_id not in self.graph[mod_id] and mod_id not in self.graph[before_id]:
-                        self.graph[mod_id].add(before_id)
-                        self.reverse_graph[before_id].add(mod_id)
-                        self.in_degree[before_id] += 1
+                target = references[key]
+                if target is None:
+                    if required:
+                        missing_deps.setdefault(mod_id, []).append(reference)
+                elif relation == "before":
+                    add_edge(index, target)
+                else:
+                    add_edge(target, index)
 
-            for after_original_id in mod.load_after:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(after_original_id, enabled_set)
-                for after_id in matched_mod_ids:
-                    if mod_id not in self.graph[after_id] and after_id not in self.graph[mod_id]:
-                        self.graph[after_id].add(mod_id)
-                        self.reverse_graph[mod_id].add(after_id)
-                        self.in_degree[mod_id] += 1
+        return graph, in_degree, missing_deps
 
-        has_cycle, cycle = self._detect_cycle(enabled_mods)
-        return has_cycle, cycle, missing_deps
-
-    def _detect_cycle(self, nodes: List[str]) -> Tuple[bool, List[str]]:
-        WHITE, GRAY, BLACK = 0, 1, 2
-        color = {node: WHITE for node in nodes}
-        parent = {}
-        cycle_path = []
-
-        def dfs(node: str, path: List[str]) -> bool:
-            color[node] = GRAY
-            path.append(node)
-
-            for neighbor in self.graph.get(node, set()):
-                if color.get(neighbor, WHITE) == GRAY:
-                    cycle_start = path.index(neighbor)
-                    nonlocal cycle_path
-                    cycle_path = path[cycle_start:] + [neighbor]
-                    return True
-                if color.get(neighbor, WHITE) == WHITE:
-                    if dfs(neighbor, path):
-                        return True
-
-            path.pop()
-            color[node] = BLACK
-            return False
-
-        for node in nodes:
-            if color[node] == WHITE:
-                if dfs(node, []):
-                    return True, cycle_path
-
-        return False, []
-
-    def _get_mod_priority(self, mod_id: str) -> int:
-        """获取mod的排序优先级（数值越小越优先）"""
-        mod = self.mods.get(mod_id)
-        if not mod:
-            return 3
-        if mod.mod_type == ModType.CORE:
-            return 0
-        if mod.mod_type == ModType.DLC:
-            return 1
-        return 2
+    @staticmethod
+    def _find_cycle(graph: list[set[int]], in_degree: list[int]) -> list[int]:
+        visited: set[int] = set()
+        for root, degree in enumerate(in_degree):
+            if not degree or root in visited:
+                continue
+            path = [root]
+            positions = {root: 0}
+            visited.add(root)
+            stack = [iter(graph[root])]
+            while stack:
+                neighbor = next(stack[-1], None)
+                if neighbor is None:
+                    stack.pop()
+                    del positions[path.pop()]
+                elif neighbor in positions:
+                    return path[positions[neighbor]:]
+                elif in_degree[neighbor] and neighbor not in visited:
+                    visited.add(neighbor)
+                    positions[neighbor] = len(path)
+                    path.append(neighbor)
+                    stack.append(iter(graph[neighbor]))
+        return []
 
     def topological_sort(self, enabled_mods: List[str]) -> Tuple[List[str], Dict[str, List[str]]]:
-        """拓扑排序
+        """拓扑排序，优先处理已满足约束且在原顺序中靠前的 Mod。
 
         Returns:
             Tuple[sorted_mod_ids, missing_deps_map]
             missing_deps_map: {mod_id: [missing_dep_original_ids]}
         """
-        has_cycle, cycle, missing_deps = self._build_topological_graph(enabled_mods)
-
-        if has_cycle:
-            raise ValueError(tr("msg_circular_dependency") + f": {' -> '.join(cycle)}")
-
-        in_degree = {node: cnt for node, cnt in self.in_degree.items()}
-
-        queue = deque()
-        zero_in_degree = [mod_id for mod_id in enabled_mods if in_degree.get(mod_id, 0) == 0]
-        zero_in_degree.sort(key=lambda x: (self._get_mod_priority(x), x))
-        queue.extend(zero_in_degree)
+        graph, in_degree, missing_deps = self._build_topological_graph(enabled_mods)
+        mod_count = len(enabled_mods)
+        ready = [index for index in range(mod_count) if in_degree[index] == 0]
+        heapify(ready)
 
         result = []
 
-        while queue:
-            current = queue.popleft()
-            result.append(current)
+        while ready:
+            current = heappop(ready)
+            result.append(enabled_mods[current])
 
-            neighbors = list(self.graph.get(current, set()))
-            neighbors.sort(key=lambda x: (self._get_mod_priority(x), x))
+            # Release ready shared vertices before choosing the next real Mod.
+            unlocked = [current]
+            while unlocked:
+                for neighbor in graph[unlocked.pop()]:
+                    in_degree[neighbor] -= 1
+                    if in_degree[neighbor] == 0:
+                        if neighbor < mod_count:
+                            heappush(ready, neighbor)
+                        else:
+                            unlocked.append(neighbor)
 
-            for neighbor in neighbors:
-                if neighbor not in in_degree:
-                    continue
-
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0:
-                    queue.append(neighbor)
-
-        if len(result) != len(enabled_mods):
-            raise RuntimeError("环")
+        if len(result) != mod_count:
+            cycle = [enabled_mods[index] for index in self._find_cycle(graph, in_degree) if index < mod_count]
+            if cycle:
+                raise DependencyCycleError(cycle + cycle[:1])
+            raise ValueError("Invalid enabled Mod order")
 
         return result, missing_deps
 
-    def get_missing_dependencies(self, mod_id: str, enabled_mods: List[str]) -> List[str]:
-        """获取缺失的依赖列表
-        
-        强依赖必须被启用。如果依赖存在于所有Mod中但未被启用，也是缺失依赖。
-        如果依赖完全不存在于扫描的Mod中，也是缺失依赖。
-        """
-        mod = self.mods.get(mod_id)
-        if not mod:
-            return []
+    def iter_missing_dependencies(
+        self, mod_ids: Iterable[str], enabled_ids: set[str],
+    ) -> Iterator[tuple[str, list[str]]]:
+        available: dict[str, bool] = {}
+        for mod_id in mod_ids:
+            missing = []
+            for reference in self.mods[mod_id].depended_modules:
+                key = self.id_comparer.normalize_id(reference)
+                if key not in available:
+                    available[key] = next(self._enabled_reference_matches(reference, enabled_ids), None) is not None
+                if not available[key]:
+                    missing.append(reference)
+            yield mod_id, missing
 
-        enabled_set = set(enabled_mods)
-        missing_dependencies = []
+    def plan_repair(self, enabled_order: list[str], selections: dict[str, str]) -> DependencyRepair:
+        order = list(enabled_order)
+        enabled = set(order)
+        normalize = self.id_comparer.normalize_id
+        provided = {normalize(reference) for mod_id in enabled for reference in self.mods[mod_id].reference_ids}
+        pending = deque(order)
+        choices = {}
+        while pending:
+            mod_id = pending.popleft()
+            for reference in self.mods[mod_id].depended_modules:
+                key = normalize(reference)
+                if key in provided or key in choices:
+                    continue
+                candidates = tuple(self.id_comparer.iter_reference_matches(reference))
+                if not candidates:
+                    continue
+                selected = selections.get(key)
+                if len(candidates) == 1:
+                    selected = candidates[0]
+                if selected in candidates:
+                    enabled.add(selected)
+                    provided.update(normalize(ref) for ref in self.mods[selected].reference_ids)
+                    order.append(selected)
+                    pending.append(selected)
+                else:
+                    choices[key] = candidates
 
-        for dep_original_id in mod.depended_modules:
-            matched_mod_ids = self._get_enabled_mod_ids_by_original_id(dep_original_id, enabled_set)
-            if not matched_mod_ids:
-                missing_dependencies.append(dep_original_id)
+        choices = {key: candidates for key, candidates in choices.items() if key not in provided}
+        if choices:
+            return DependencyRepair(order, choices, {})
 
-        return missing_dependencies
+        violations, missing = self.validate(order)
+        if violations:
+            order, _ = self.topological_sort(order)
+        added = enabled.difference(enabled_order)
+        conflicts = self._find_new_conflicts(order, enabled, added) if added else None
+        return DependencyRepair(order, choices, missing, conflicts)
 
-    def validate_load_order(self, ordered_mods: List[str]) -> Tuple[bool, List[str]]:
+    def _find_new_conflicts(
+        self, order: list[str], enabled: set[str], added: set[str],
+    ) -> ConflictPairs:
+        match_enabled = self._reference_lookup(enabled)
+        match_added = self._reference_lookup(added)
+        normalize = self.id_comparer.normalize_id
+        targets_by_group: list[tuple[str, ...]] = []
+        group_by_targets: dict[tuple[str, ...], int] = {}
+
+        @cache
+        def group_for(is_added: bool, references: tuple[str, ...]) -> int | None:
+            matches = match_enabled if is_added else match_added
+            targets = tuple(dict.fromkeys(target for reference in references for target in matches(reference)))
+            if not targets:
+                return None
+            group = group_by_targets.get(targets)
+            if group is None:
+                group = len(targets_by_group)
+                group_by_targets[targets] = group
+                targets_by_group.append(targets)
+            return group
+
+        source_groups = {}
+        for mod_id in order:
+            references = tuple(dict.fromkeys(map(normalize, self.mods[mod_id].incompatible_modules)))
+            if references and (group := group_for(mod_id in added, references)) is not None:
+                source_groups[mod_id] = group
+        return ConflictPairs(source_groups, targets_by_group)
+
+    def disable_impacts(self, enabled_order: list[str], removing: Iterable[str]) -> dict[str, list[str]]:
+        enabled = set(enabled_order)
+        removed = enabled.intersection(removing)
+        remaining = enabled - removed
+        removed_references = {
+            self.id_comparer.normalize_id(reference)
+            for mod_id in removed if (mod := self.mods.get(mod_id)) is not None
+            for reference in mod.reference_ids
+        }
+        lost_references = set()
+        affected = set()
+        for reference in removed_references:
+            dependents = remaining.intersection(self._dependents_by_reference.get(reference, ()))
+            if dependents and next(self._enabled_reference_matches(reference, remaining), None) is None:
+                lost_references.add(reference)
+                affected.update(dependents)
+        if not affected:
+            return {}
+        return {
+            mod_id: [ref for ref in self.mods[mod_id].depended_modules
+                     if self.id_comparer.normalize_id(ref) in lost_references]
+            for mod_id in enabled_order if mod_id in affected
+        }
+
+    def validate(self, ordered_mods: Sequence[str]) -> tuple[list[LoadOrderViolation], dict[str, list[str]]]:
         errors = []
+        missing_deps = {}
         mod_positions = {mod_id: i for i, mod_id in enumerate(ordered_mods)}
-        enabled_set = set(ordered_mods)
+        bounds: dict[str, tuple[int, int] | None] = {}
 
         for i, mod_id in enumerate(ordered_mods):
             mod = self.mods.get(mod_id)
             if not mod:
                 continue
 
-            for dep_original_id in mod.depended_modules:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(dep_original_id, enabled_set)
-                for dep_id in matched_mod_ids:
-                    if dep_id in mod_positions:
-                        if mod_positions[dep_id] > i:
-                            errors.append(tr("error_should_load_after").format(mod.name, dep_original_id))
+            violated = set()
+            for reference, relation, required in self._iter_constraints(mod):
+                key = self.id_comparer.normalize_id(reference)
+                if key not in bounds:
+                    positions = [mod_positions[target_id] for target_id in self.id_comparer.iter_reference_matches(reference)
+                                 if target_id in mod_positions]
+                    bounds[key] = (min(positions), max(positions)) if positions else None
+                match = bounds[key]
+                if match is None:
+                    if required:
+                        missing_deps.setdefault(mod_id, []).append(reference)
+                    continue
+                first, last = match
+                ordered = i < first if relation == "before" else last < i
+                if not ordered and (reference, relation) not in violated:
+                    violated.add((reference, relation))
+                    errors.append(LoadOrderViolation(mod_id, mod.name, reference, relation))
 
-            for before_original_id in mod.load_before:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(before_original_id, enabled_set)
-                for before_id in matched_mod_ids:
-                    if before_id in mod_positions:
-                        if mod_positions[before_id] < i:
-                            errors.append(tr("error_should_load_before").format(mod.name, before_original_id))
-
-            for after_original_id in mod.load_after:
-                matched_mod_ids = self._get_enabled_mod_ids_by_original_id(after_original_id, enabled_set)
-                for after_id in matched_mod_ids:
-                    if after_id in mod_positions:
-                        if mod_positions[after_id] > i:
-                            errors.append(tr("error_should_load_after").format(mod.name, after_original_id))
-
-        return len(errors) == 0, errors
+        return errors, missing_deps

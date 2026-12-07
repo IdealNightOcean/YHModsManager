@@ -57,7 +57,7 @@ class I18nManager:
         self._plugin_translations: Dict[str, Dict[str, Dict[str, str]]] = {}
         self._current_language: Language = initial_language or self.DEFAULT_LANGUAGE
 
-        self._json = get_json_manager(config_dir)
+        self._json = get_json_manager()
 
         self._ensure_translation_loaded(self._current_language)
         if self._current_language != self.DEFAULT_LANGUAGE:
@@ -70,11 +70,20 @@ class I18nManager:
         self._load_translation(lang)
 
     def _load_translation(self, lang: Language):
-        filepath = os.path.join(self.i18n_dir, f"{lang.value}.json")
-        if not os.path.exists(filepath):
-            resource_i18n_dir = get_resource_path(os.path.join("config", "i18n"))
-            filepath = os.path.join(resource_i18n_dir, f"{lang.value}.json")
-        self._translations[lang.value] = self._json.load_from_file(filepath, default={})
+        filename = f"{lang.value}.json"
+        filepath = os.path.join(self.i18n_dir, filename)
+        bundled = get_resource_path(os.path.join("config", "i18n", filename))
+        catalog = self._read_catalog(bundled)
+        if os.path.normcase(os.path.abspath(filepath)) != os.path.normcase(os.path.abspath(bundled)):
+            catalog.update(self._read_catalog(filepath))
+        self._translations[lang.value] = catalog
+
+    def _read_catalog(self, filepath: str) -> dict[str, str]:
+        catalog = self._json.load_from_file(filepath, default={})
+        if not isinstance(catalog, dict):
+            logger.warning("Expected a translation object in %s", filepath)
+            return {}
+        return {key: value for key, value in catalog.items() if isinstance(value, str)}
 
     def _save_translation(self, lang: Language):
         filepath = os.path.join(self.i18n_dir, f"{lang.value}.json")
@@ -89,11 +98,10 @@ class I18nManager:
 
         lang_code = self._current_language.value
         filepath = os.path.join(i18n_dir, f"{lang_code}.json")
-        self._plugin_translations[plugin_id][lang_code] = self._json.load_from_file(filepath, default={})
+        self._plugin_translations[plugin_id][lang_code] = self._read_catalog(filepath)
         if lang_code != self.DEFAULT_LANGUAGE.value:
             default_filepath = os.path.join(i18n_dir, f"{self.DEFAULT_LANGUAGE.value}.json")
-            self._plugin_translations[plugin_id][self.DEFAULT_LANGUAGE.value] = self._json.load_from_file(
-                default_filepath, default={})
+            self._plugin_translations[plugin_id][self.DEFAULT_LANGUAGE.value] = self._read_catalog(default_filepath)
 
     def unload_plugin_translations(self, plugin_id: str):
         if plugin_id in self._plugin_translations:
@@ -116,28 +124,29 @@ class I18nManager:
     def translate(self, key: str, *args) -> str:
         lang_code = self._current_language.value
         self._ensure_translation_loaded(self._current_language)
+        current = self._translations.get(lang_code, {})
+        fallback = self._translations.get(self.DEFAULT_LANGUAGE.value, {})
+        text = current.get(key)
 
-        if key.startswith("plugin."):
+        if text is None and key.startswith("plugin."):
             parts = key.split(".", 2)
-            if len(parts) >= 3:
+            if len(parts) == 3:
                 plugin_id = parts[1]
                 plugin_key = parts[2]
                 plugin_trans = self._plugin_translations.get(plugin_id, {})
-                translations = plugin_trans.get(lang_code, {})
-                text = translations.get(plugin_key)
+                text = plugin_trans.get(lang_code, {}).get(plugin_key)
                 if text is None:
-                    main_translations = self._translations.get(lang_code, {})
-                    text = main_translations.get(plugin_key, key)
-            else:
-                text = key
-        else:
-            translations = self._translations.get(lang_code, {})
-            text = translations.get(key, key)
+                    text = plugin_trans.get(self.DEFAULT_LANGUAGE.value, {}).get(plugin_key)
+                if text is None:
+                    text = current.get(plugin_key, fallback.get(plugin_key))
+
+        if text is None:
+            text = fallback.get(key, key)
 
         if args:
             try:
                 text = text.format(*args)
-            except (IndexError, KeyError) as e:
+            except (IndexError, KeyError, ValueError) as e:
                 logger.debug(f"Translation format error for key '{key}': {e}")
 
         return text

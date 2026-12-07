@@ -1,8 +1,10 @@
+from html import escape
+
 from PyQt6.QtCore import Qt, QRect
 from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFontMetrics, QFont
 from PyQt6.QtWidgets import QListWidgetItem, QStyledItemDelegate, QStyle, QStyleOptionViewItem
 
-from yh_mods_manager_sdk import ListType, StatusType, Mod, ListItemState
+from yh_mods_manager_sdk import ListType, StatusType, Mod, ListItemState, ToggleListEntry
 from yh_mods_manager_sdk.enum_extension import EnumExtension
 from utils.icons import IconManager, get_mod_type_icon, get_status_icon, get_tooltip_with_icon
 from ..i18n import tr
@@ -10,61 +12,49 @@ from ..styles import FontSize, get_calculated_font_size, get_ui_constant
 from ..theme_manager import get_color
 
 
-def get_status_colors():
-    return {
-        StatusType.NORMAL: get_color('status_normal'),
-        StatusType.WARNING: get_color('status_warning'),
-        StatusType.ERROR: get_color('status_error'),
-    }
+# 模块级缓存：主题变化时清空
+_status_colors_cache = {}
+_status_colors_theme_id = None
+
+
+def get_cached_status_colors():
+    """带缓存的状态颜色获取，主题变化时自动刷新"""
+    global _status_colors_cache, _status_colors_theme_id
+    from ui.theme_manager import get_theme_manager
+    current_theme = get_theme_manager().current_theme_id
+    if current_theme != _status_colors_theme_id:
+        _status_colors_cache = {
+            StatusType.NORMAL: get_color('status_normal'),
+            StatusType.WARNING: get_color('status_warning'),
+            StatusType.ERROR: get_color('status_error'),
+        }
+        _status_colors_theme_id = current_theme
+    return _status_colors_cache
 
 
 class DelegateDataProvider:
-    """为ModListDelegate提供数据的接口，解耦Delegate与MainWindow的直接依赖
+    """Store selection state and evaluate plugin highlights for rows as Qt paints them."""
 
-    在paint()前由列表控件更新数据，Delegate仅读取，不反向访问MainWindow。
-    """
-
-    def __init__(self):
+    def __init__(self, resolve_plugin_highlight=None):
         self._selection_states: dict = {}
         self._primary_id: str = None
         self._is_primary_enabled: bool = False
         self._primary_dependencies: set = set()
+        self._resolve_plugin_highlight = resolve_plugin_highlight
         self._plugin_highlights: dict = {}
 
-    def update(self, selection_manager=None, mod_manager=None, highlight_manager=None, all_mod_ids: list = None):
+    def update(self, selection_manager, mod_manager):
         """从管理器中提取数据，缓存到本地"""
-        self._selection_states.clear()
-        self._primary_id = None
-        self._is_primary_enabled = False
-        self._primary_dependencies.clear()
+        self._selection_states = {
+            mod_id: selection_manager.get_state(mod_id) for mod_id in selection_manager.get_selected_ids()
+        }
+        self._primary_id = selection_manager.get_primary_selection()
+        self._is_primary_enabled = bool(self._primary_id and mod_manager.is_mod_enabled(self._primary_id))
+        self._primary_dependencies = mod_manager.get_mod_dependencies(self._primary_id) if self._primary_id else set()
+        self.invalidate_plugin_highlights()
+
+    def invalidate_plugin_highlights(self):
         self._plugin_highlights.clear()
-
-        if selection_manager:
-            self._primary_id = selection_manager.get_primary_selection()
-            if all_mod_ids:
-                for mod_id in all_mod_ids:
-                    self._selection_states[mod_id] = selection_manager.get_state(mod_id)
-
-        if mod_manager and self._primary_id:
-            self._is_primary_enabled = mod_manager.is_mod_enabled(self._primary_id)
-            self._primary_dependencies = mod_manager.get_mod_dependencies(self._primary_id)
-
-        if highlight_manager:
-            pass  # highlight逐mod查询，见get_plugin_highlight
-
-    def update_highlights(self, highlight_manager, mod_ids: list):
-        """批量更新插件高亮"""
-        self._plugin_highlights.clear()
-        if highlight_manager:
-            for mod_id in mod_ids:
-                mod = None
-                # highlight_manager需要Mod对象，由调用方提供
-                # 此处仅缓存已有结果
-
-    def set_plugin_highlight(self, mod_id: str, highlight):
-        """设置单个mod的插件高亮"""
-        if highlight:
-            self._plugin_highlights[mod_id] = highlight
 
     def get_selection_state(self, mod_id: str) -> ListItemState:
         return self._selection_states.get(mod_id, ListItemState.NONE)
@@ -78,24 +68,30 @@ class DelegateDataProvider:
     def is_dependency_of_primary(self, mod_id: str) -> bool:
         return mod_id in self._primary_dependencies
 
-    def get_plugin_highlight(self, mod_id: str):
-        return self._plugin_highlights.get(mod_id)
+    def get_plugin_highlight(self, mod: Mod):
+        if self._resolve_plugin_highlight is None:
+            return None
+        if mod.id not in self._plugin_highlights:
+            self._plugin_highlights[mod.id] = self._resolve_plugin_highlight(mod)
+        return self._plugin_highlights[mod.id]
 
 
 class ModListItem(QListWidgetItem):
 
-    def __init__(self, mod: Mod, show_order: bool = False, order: int = 0, is_masked: bool = False, parent=None):
-        super().__init__(parent)
+    def __init__(self, mod: Mod):
+        super().__init__()
         self.mod = mod
-        self.show_order = show_order
-        self.order = order
-        self.is_masked = is_masked
-        self.update_display()
+        self.is_masked = False
 
-    def update_display(self):
+    def data(self, role):
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+            return self.mod.display_name
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return self._tooltip()
+        return super().data(role)
+
+    def _tooltip(self):
         mod = self.mod
-        self.setText(mod.display_name)
-
         tooltip_parts = []
         if mod.custom_name:
             tooltip_parts.append(f"{tr('custom_name')}: {mod.custom_name}")
@@ -120,28 +116,46 @@ class ModListItem(QListWidgetItem):
 
             tooltip_parts.append("")
             tooltip_parts.append(get_tooltip_with_icon(tr(EnumExtension.get_issue_label_key(issue_status)), icon_name,
-                                                       get_color(color_key), 14) + (":" if details else ""))
+                                                       get_color(color_key), 14) + ":")
+            tooltip_parts.extend(f"  - {detail}" for detail in details)
 
-            if details:
-                for detail in details:
-                    tooltip_parts.append(f"  - {detail}")
+        return "<br>".join(tooltip_parts)
 
-        self.setToolTip("<br>".join(tooltip_parts))
+
+class ToggleListItem(QListWidgetItem):
+    def __init__(self, entry: ToggleListEntry, parent=None):
+        super().__init__(entry.title, parent)
+        self.entry = entry
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if entry.can_toggle:
+            flags |= Qt.ItemFlag.ItemIsDragEnabled
+        self.setFlags(flags)
+        self.setData(Qt.ItemDataRole.UserRole, entry.id)
+
+    def update_display(self, metadata=None):
+        title = metadata.custom_name if metadata and metadata.custom_name else self.entry.title
+        if self.entry.annotation:
+            title = f"{title} ({self.entry.annotation})"
+        self.setText(title)
+
+        tooltip = [title]
+        if metadata and metadata.custom_name:
+            tooltip.append(f"{tr('original_name')}: {self.entry.title}")
+        if metadata and metadata.note:
+            tooltip.append(f"{tr('note')}: {metadata.note}")
+        self.setToolTip("<br>".join(escape(line) for line in tooltip))
+        color = QColor(metadata.custom_color) if metadata and metadata.custom_color else QColor()
+        self.setForeground(QBrush(color) if color.isValid() else QBrush())
 
 
 class ModListDelegate(QStyledItemDelegate):
     def __init__(self, parent=None, base_font_size=11, data_provider: DelegateDataProvider = None):
         super().__init__(parent)
         self._base_font_size = base_font_size
-        self._default_tag_color = get_color('tag_default')
         self._data_provider = data_provider or DelegateDataProvider()
         self._color_cache: dict = {}
         self._cache_theme_id: str = None
 
-        self._status_bar_width = get_ui_constant('mod_list_item', 'status_bar_width', 4)
-        self._order_box_width = get_ui_constant('mod_list_item', 'order_box_width', 28)
-        self._order_box_height = get_ui_constant('mod_list_item', 'order_box_height', 20)
-        self._info_box_padding = get_ui_constant('mod_list_item', 'info_box_padding', 8)
         self._box_spacing = get_ui_constant('mod_list_item', 'box_spacing', 6)
         self._border_radius = get_ui_constant('mod_list_item', 'border_radius', 6)
         self._order_font_size = get_ui_constant('mod_list_item', 'order_font_size', 9)
@@ -168,7 +182,7 @@ class ModListDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _get_status_color(mod: Mod) -> str:
-        status_colors = get_status_colors()
+        status_colors = get_cached_status_colors()
         if mod.has_visible_static_issue():
             return status_colors[StatusType.ERROR]
         elif mod.has_visible_warning_issue():
@@ -211,7 +225,7 @@ class ModListDelegate(QStyledItemDelegate):
         parent = self.parent()
         item = parent.itemFromIndex(index) if parent else None
 
-        if not item:
+        if not isinstance(item, (ModListItem, ToggleListItem)):
             if option.state & QStyle.StateFlag.State_Selected:
                 painter.fillRect(option.rect, self._cached_color('surface_selected'))
             elif option.state & QStyle.StateFlag.State_MouseOver:
@@ -225,24 +239,19 @@ class ModListDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        mod = item.mod
-        order = item.order
-
+        mod = item.mod if isinstance(item, ModListItem) else None
         provider = self._data_provider
-
-        item_state = provider.get_selection_state(mod.id)
-        primary_id = provider.get_primary_id()
-        is_selected_enabled = provider.is_primary_enabled()
-
-        is_dependency_of_selected = False
-        if primary_id and is_selected_enabled and primary_id != mod.id:
-            is_dependency_of_selected = provider.is_dependency_of_primary(mod.id)
-
-        is_global_selected = bool(item_state & ListItemState.GLOBAL_SELECTED)
-        is_multi_selected = bool(item_state & ListItemState.MULTI_SELECTED)
-        is_any_selected = bool(item_state & ListItemState.SELECTED)
-
-        is_enabled_list = parent.list_type == ListType.ENABLED if parent else False
+        if mod is not None:
+            item_state = provider.get_selection_state(mod.id)
+            is_selected = bool(item_state & (ListItemState.GLOBAL_SELECTED | ListItemState.MULTI_SELECTED | ListItemState.SELECTED))
+            primary_id = provider.get_primary_id()
+            is_dependency_of_selected = (primary_id and provider.is_primary_enabled() and primary_id != mod.id
+                                         and provider.is_dependency_of_primary(mod.id))
+            plugin_highlight = None if is_selected or is_dependency_of_selected else provider.get_plugin_highlight(mod)
+        else:
+            is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            is_dependency_of_selected = False
+            plugin_highlight = None
 
         if option.features & QStyleOptionViewItem.ViewItemFeature.Alternate:
             painter.fillRect(option.rect, self._cached_color('surface_light'))
@@ -264,37 +273,33 @@ class ModListDelegate(QStyledItemDelegate):
 
         item_right = item_left + item_width
 
-        status_color_str = ModListDelegate._get_status_color(mod)
-        status_color = QColor(status_color_str)
+        if mod is not None:
+            text_color = self._get_text_color(mod)
+        else:
+            foreground = item.foreground()
+            text_color = (foreground.color() if foreground.style() != Qt.BrushStyle.NoBrush
+                          else self._cached_color('text'))
 
-        text_color = self._get_text_color(mod)
-
-        box_height = 26
+        box_height = self._box_height
         box_y = item_top + (item_height - box_height) // 2
 
-        left_margin = self._enabled_left_margin if is_enabled_list else self._disabled_left_margin
-        current_x = item_left + left_margin
-
-        order_font = QFont(font)
-        order_font.setPointSize(get_calculated_font_size(self._order_font_size, FontSize.BASE))
-        order_fm = QFontMetrics(order_font)
-        order_text = str(order)
-        order_box_width = order_fm.horizontalAdvance(order_text) + 8
-        order_box_width = max(order_box_width, 22)
-        order_box_rect = QRect(current_x, box_y, order_box_width, box_height)
-
-        semi_transparent_status = QColor(status_color)
-        semi_transparent_status.setAlpha(180)
-        ModListDelegate._draw_rounded_box(painter, order_box_rect, semi_transparent_status, self._cached_color('border'),
-                                          self._border_radius)
-
-        order_text_rect = QRect(current_x, box_y, order_box_width, box_height)
-        order_text_color = self._cached_color('text')
-        painter.setPen(QPen(order_text_color))
-        painter.setFont(order_font)
-        painter.drawText(order_text_rect, Qt.AlignmentFlag.AlignCenter, order_text)
-
-        current_x = order_box_rect.right() + self._box_spacing
+        current_x = item_left + self._disabled_left_margin
+        if mod is not None:
+            if parent and parent.list_type == ListType.ENABLED:
+                current_x = item_left + self._enabled_left_margin
+            order_font = QFont(font)
+            order_font.setPointSize(get_calculated_font_size(self._order_font_size, FontSize.BASE))
+            order_text = str(index.row() + 1)
+            order_width = max(QFontMetrics(order_font).horizontalAdvance(order_text) + 8, 22)
+            order_rect = QRect(current_x, box_y, order_width, box_height)
+            status_color = QColor(ModListDelegate._get_status_color(mod))
+            status_color.setAlpha(180)
+            ModListDelegate._draw_rounded_box(painter, order_rect, status_color, self._cached_color('border'),
+                                              self._border_radius)
+            painter.setPen(QPen(self._cached_color('text')))
+            painter.setFont(order_font)
+            painter.drawText(order_rect, Qt.AlignmentFlag.AlignCenter, order_text)
+            current_x = order_rect.right() + self._box_spacing
 
         info_box_left = current_x
         info_box_width = item_right - self._disabled_left_margin - info_box_left
@@ -304,9 +309,7 @@ class ModListDelegate(QStyledItemDelegate):
 
         info_box_rect = QRect(info_box_left, box_y, info_box_width, box_height)
 
-        plugin_highlight = provider.get_plugin_highlight(mod.id)
-
-        if is_global_selected or is_multi_selected or is_any_selected:
+        if is_selected:
             info_bg_color = self._cached_color('surface_selected')
             info_border_color = self._cached_color('surface_selected_hover')
         elif is_dependency_of_selected:
@@ -332,7 +335,8 @@ class ModListDelegate(QStyledItemDelegate):
         icon_y = box_y + (box_height - icon_size) // 2
         icon_x = content_left
 
-        mod_type_icon = get_mod_type_icon(mod.mod_type, icon_size)
+        mod_type = mod.mod_type if mod is not None else item.entry.icon_type
+        mod_type_icon = get_mod_type_icon(mod_type, icon_size)
         pixmap = mod_type_icon.pixmap(icon_size, icon_size)
         painter.drawPixmap(icon_x, icon_y, pixmap)
 
@@ -341,18 +345,19 @@ class ModListDelegate(QStyledItemDelegate):
         status_icon_size = self._status_icon_size
         status_icon_y = box_y + (box_height - status_icon_size) // 2
 
-        for issue_status in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
-            if mod.has_visible_issue(issue_status):
-                icon = get_status_icon(issue_status, status_icon_size)
-                pixmap = icon.pixmap(status_icon_size, status_icon_size)
-                painter.drawPixmap(current_x, status_icon_y, pixmap)
-                current_x += status_icon_size + self._status_icon_spacing
+        if mod is not None:
+            for issue_status in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
+                if mod.has_visible_issue(issue_status):
+                    icon = get_status_icon(issue_status, status_icon_size)
+                    pixmap = icon.pixmap(status_icon_size, status_icon_size)
+                    painter.drawPixmap(current_x, status_icon_y, pixmap)
+                    current_x += status_icon_size + self._status_icon_spacing
 
         max_text_width = content_right - current_x - self._icon_text_spacing
         if max_text_width < 0:
             max_text_width = 0
 
-        mod_name = mod.display_name
+        mod_name = mod.display_name if mod is not None else item.text()
         if fm.horizontalAdvance(mod_name) > max_text_width:
             mod_name = ModListDelegate._elide_text(mod_name, fm, max_text_width)
 
@@ -362,7 +367,7 @@ class ModListDelegate(QStyledItemDelegate):
         painter.setFont(font)
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, mod_name)
 
-        if item.is_masked:
+        if mod is not None and item.is_masked:
             mask_color = QColor(self._cached_color('surface'))
             mask_color.setAlpha(180)
             painter.fillRect(option.rect, mask_color)

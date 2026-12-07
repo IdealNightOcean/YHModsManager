@@ -6,6 +6,7 @@
 import logging
 from dataclasses import dataclass
 from enum import Enum
+from itertools import chain
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -56,13 +57,7 @@ EventHandler = Callable[[PluginEvent], None]
 
 
 class PluginEventBus:
-    """插件事件总线
-    
-    遵循插件系统规范：
-    - 松耦合：发布者和订阅者互不依赖
-    - 异步安全：事件处理不阻塞主线程
-    - 可扩展：支持自定义事件类型
-    """
+    """在发布者线程中同步通知插件事件订阅者。"""
 
     def __init__(self):
         self._handlers: Dict[PluginEventType, List[EventHandler]] = {}
@@ -76,17 +71,15 @@ class PluginEventBus:
             event_type: 事件类型
             handler: 事件处理函数
         """
-        if event_type not in self._handlers:
-            self._handlers[event_type] = []
-        if handler not in self._handlers[event_type]:
-            self._handlers[event_type].append(handler)
+        handlers = self._handlers.setdefault(event_type, [])
+        if handler not in handlers:
+            handlers.append(handler)
 
     def subscribe_once(self, event_type: PluginEventType, handler: EventHandler) -> None:
         """订阅事件（仅触发一次）"""
-        if event_type not in self._once_handlers:
-            self._once_handlers[event_type] = []
-        if handler not in self._once_handlers[event_type]:
-            self._once_handlers[event_type].append(handler)
+        handlers = self._once_handlers.setdefault(event_type, [])
+        if handler not in handlers:
+            handlers.append(handler)
 
     def subscribe_all(self, handler: EventHandler) -> None:
         """订阅所有事件"""
@@ -95,18 +88,18 @@ class PluginEventBus:
 
     def unsubscribe(self, event_type: PluginEventType, handler: EventHandler) -> None:
         """取消订阅事件"""
-        if event_type in self._handlers and handler in self._handlers[event_type]:
-            self._handlers[event_type].remove(handler)
-        if event_type in self._once_handlers and handler in self._once_handlers[event_type]:
-            self._once_handlers[event_type].remove(handler)
+        for registry in (self._handlers, self._once_handlers):
+            handlers = registry.get(event_type)
+            if handlers and handler in handlers:
+                handlers.remove(handler)
 
     def unsubscribe_all(self, handler: EventHandler) -> None:
         """取消订阅所有事件"""
         if handler in self._wildcard_handlers:
             self._wildcard_handlers.remove(handler)
-        for event_type in self._handlers:
-            if handler in self._handlers[event_type]:
-                self._handlers[event_type].remove(handler)
+        for handlers in chain(self._handlers.values(), self._once_handlers.values()):
+            if handler in handlers:
+                handlers.remove(handler)
 
     def publish(self, event_type: PluginEventType, data: Dict[str, Any] = None, source: str = "main") -> None:
         """发布事件"""
@@ -116,27 +109,14 @@ class PluginEventBus:
             source=source
         )
 
-        for handler in self._wildcard_handlers:
+        # Capture the subscribers before callbacks can change subscriptions or publish another event.
+        handlers = chain(tuple(self._wildcard_handlers), tuple(self._handlers.get(event_type, ())),
+                         self._once_handlers.pop(event_type, ()))
+        for handler in handlers:
             try:
                 handler(event)
-            except Exception as e:
-                logger.error(f"Event handler error (wildcard): {e}")
-
-        if event_type in self._handlers:
-            for handler in self._handlers[event_type]:
-                try:
-                    handler(event)
-                except Exception as e:
-                    logger.error(f"Event handler error ({event_type.value}): {e}")
-
-        if event_type in self._once_handlers:
-            handlers = self._once_handlers[event_type].copy()
-            self._once_handlers[event_type] = []
-            for handler in handlers:
-                try:
-                    handler(event)
-                except Exception as e:
-                    logger.error(f"Event handler error (once {event_type.value}): {e}")
+            except (Exception, SystemExit) as error:
+                logger.error("Plugin event %s handler failed: %s", event_type.value, error)
 
     def clear(self) -> None:
         """清除所有订阅"""
@@ -146,7 +126,7 @@ class PluginEventBus:
 
     def get_handlers(self, event_type: PluginEventType) -> List[EventHandler]:
         """获取指定事件类型的所有处理函数"""
-        return self._handlers.get(event_type, [])
+        return list(self._handlers.get(event_type, ()))
 
 
 _event_bus: Optional[PluginEventBus] = None

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yh_mods_manager_sdk"
-version = "1.0.0"
+version = "2.0.2"
 description = "Plugin SDK for YH Mods Manager - Develop plugins without main application source code"
 readme = "README.md"
 license = { text = "AGPL v3" }

@@ -2,7 +2,7 @@
 Toast提示组件 - 可复用的自动消失提示界面
 """
 from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QPoint
-from PyQt6.QtGui import QColor, QPainter, QBrush, QFont
+from PyQt6.QtGui import QColor, QPainter, QBrush, QFont, QPalette
 from PyQt6.QtWidgets import QWidget, QLabel, QVBoxLayout, QGraphicsOpacityEffect
 
 from .styles import FontSize, get_calculated_font_size, get_ui_constant
@@ -36,12 +36,6 @@ class ToastWidget(QWidget):
 
         self._bg_color = QColor(get_color('toast_background'))
         self._bg_color.setAlpha(self._default_bg_alpha)
-        self._text_color = QColor(get_color('toast_text'))
-        self._border_radius = self._default_border_radius
-        self._padding = self._default_padding
-        self._font_size = self._default_font_size
-        self._duration = self._default_duration
-        self._fade_duration = self._default_fade_duration
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
@@ -59,13 +53,14 @@ class ToastWidget(QWidget):
         self._setup_animations()
 
         self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._start_fade_out)
 
     def _init_ui(self):
         """初始化UI"""
-        from PyQt6.QtGui import QPalette
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(self._padding, self._padding, self._padding, self._padding)
+        padding = self._default_padding
+        layout.setContentsMargins(padding, padding, padding, padding)
         layout.setSpacing(0)
 
         self._label = QLabel()
@@ -76,7 +71,7 @@ class ToastWidget(QWidget):
         font.setPointSize(get_calculated_font_size(self._default_font_size, FontSize.BASE))
         self._label.setFont(font)
         palette = self._label.palette()
-        palette.setColor(QPalette.ColorRole.WindowText, self._text_color)
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(get_color('toast_text')))
         self._label.setPalette(palette)
         layout.addWidget(self._label)
 
@@ -89,7 +84,7 @@ class ToastWidget(QWidget):
         brush = QBrush(self._bg_color)
         painter.setBrush(brush)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(self.rect(), self._border_radius, self._border_radius)
+        painter.drawRoundedRect(self.rect(), self._default_border_radius, self._default_border_radius)
 
     def _setup_animations(self):
         """设置动画"""
@@ -98,13 +93,13 @@ class ToastWidget(QWidget):
         self.setGraphicsEffect(self._opacity_effect)
 
         self._fade_in_animation = QPropertyAnimation(self._opacity_effect, b"opacity")
-        self._fade_in_animation.setDuration(self._fade_duration)
+        self._fade_in_animation.setDuration(self._default_fade_duration)
         self._fade_in_animation.setStartValue(0)
         self._fade_in_animation.setEndValue(1)
         self._fade_in_animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
 
         self._fade_out_animation = QPropertyAnimation(self._opacity_effect, b"opacity")
-        self._fade_out_animation.setDuration(self._fade_duration)
+        self._fade_out_animation.setDuration(self._default_fade_duration)
         self._fade_out_animation.setStartValue(1)
         self._fade_out_animation.setEndValue(0)
         self._fade_out_animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
@@ -114,8 +109,7 @@ class ToastWidget(QWidget):
             self,
             message: str,
             duration: int = None,
-            position: QPoint = None,
-            parent_widget: QWidget = None
+            position: QPoint = None
     ):
         """
         显示Toast消息
@@ -124,7 +118,6 @@ class ToastWidget(QWidget):
             message: 显示的消息文本
             duration: 显示持续时间（毫秒），默认2000ms
             position: 显示位置，默认在父窗口底部居中
-            parent_widget: 父窗口，用于计算默认位置
         """
         # 停止之前的定时器和动画
         self._hide_timer.stop()
@@ -137,7 +130,7 @@ class ToastWidget(QWidget):
 
         # 计算位置
         if position is None:
-            position = self._calculate_default_position(parent_widget or self.parent())
+            position = self._calculate_default_position(self.parent())
 
         # 确保Toast不会超出屏幕边界
         position = self._adjust_position_to_screen(position)
@@ -154,8 +147,7 @@ class ToastWidget(QWidget):
         self._fade_in_animation.start()
 
         # 启动定时器
-        self._duration = duration or self._default_duration
-        self._hide_timer.start(self._duration)
+        self._hide_timer.start(duration or self._default_duration)
 
     def _calculate_default_position(self, parent_widget: QWidget) -> QPoint:
         """计算默认显示位置（父窗口底部居中）"""
@@ -182,60 +174,6 @@ class ToastWidget(QWidget):
         """开始淡出动画"""
         self._fade_out_animation.start()
 
-    def set_style(
-            self,
-            bg_color: QColor = None,
-            text_color: QColor = None,
-            border_radius: int = None,
-            font_size: int = None,
-            padding: int = None,
-            bg_alpha: int = None
-    ):
-        """
-        设置自定义样式
-
-        Args:
-            bg_color: 背景颜色（QColor对象）
-            text_color: 文字颜色（QColor对象）
-            border_radius: 圆角半径
-            font_size: 字体大小
-            padding: 内边距（像素）
-            bg_alpha: 背景透明度 (0-255)
-        """
-        if bg_color:
-            self._bg_color = QColor(bg_color)
-        if bg_alpha is not None:
-            self._bg_color.setAlpha(bg_alpha)
-        if text_color:
-            self._text_color = QColor(text_color)
-            from PyQt6.QtGui import QPalette
-            palette = self._label.palette()
-            palette.setColor(QPalette.ColorRole.WindowText, self._text_color)
-            self._label.setPalette(palette)
-        if border_radius is not None:
-            self._border_radius = border_radius
-        if font_size is not None:
-            self._font_size = font_size
-            font = QFont()
-            font.setPointSize(get_calculated_font_size(self._default_font_size, FontSize.BASE))
-            self._label.setFont(font)
-        if padding is not None:
-            self._padding = padding
-            layout = self.layout()
-            if layout:
-                layout.setContentsMargins(self._padding, self._padding, self._padding, self._padding)
-
-    def set_duration(self, duration: int):
-        """设置默认显示持续时间（毫秒）"""
-        self._duration = duration
-
-    def set_fade_duration(self, duration: int):
-        """设置淡入淡出动画持续时间（毫秒）"""
-        self._fade_duration = duration
-        self._fade_in_animation.setDuration(duration)
-        self._fade_out_animation.setDuration(duration)
-
-
 class ToastManager:
     """
     Toast管理器 - 全局单例，方便在应用各处显示Toast
@@ -253,14 +191,10 @@ class ToastManager:
     """
 
     _instance: ToastWidget = None
-    _parent: QWidget = None
-
     @classmethod
-    def init(cls, parent: QWidget, base_font_size: int = 12):
+    def init(cls, parent: QWidget):
         """初始化Toast管理器（在主窗口中调用一次）"""
-        cls._parent = parent
         cls._instance = ToastWidget(parent)
-        cls._instance.set_style(font_size=base_font_size)
 
     @classmethod
     def show(
@@ -280,12 +214,7 @@ class ToastManager:
         if cls._instance is None:
             raise RuntimeError("ToastManager未初始化，请先调用ToastManager.init(parent)")
 
-        cls._instance.show_message(
-            message=message,
-            duration=duration,
-            position=position,
-            parent_widget=cls._parent
-        )
+        cls._instance.show_message(message, duration, position)
 
     @classmethod
     def show_at_click(
@@ -309,28 +238,4 @@ class ToastManager:
         x = click_pos.x() - cls._instance.width() // 2
         y = click_pos.y() - cls._instance.height() - 10
 
-        cls._instance.show_message(
-            message=message,
-            duration=duration,
-            position=QPoint(x, y),
-            parent_widget=cls._parent
-        )
-
-    @classmethod
-    def set_default_style(
-            cls,
-            bg_color: QColor = None,
-            text_color: QColor = None,
-            border_radius: int = None,
-            font_size: int = None
-    ):
-        """设置默认样式"""
-        if cls._instance is None:
-            raise RuntimeError("ToastManager未初始化，请先调用ToastManager.init(parent)")
-
-        cls._instance.set_style(
-            bg_color=bg_color,
-            text_color=text_color,
-            border_radius=border_radius,
-            font_size=font_size
-        )
+        cls._instance.show_message(message, duration, QPoint(x, y))

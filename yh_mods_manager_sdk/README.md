@@ -5,14 +5,94 @@
 ## 安装
 
 ```bash
-pip install vibe-ui-plugin-sdk
+pip install yh_mods_manager_sdk-2.0.2-py3-none-any.whl
 ```
+
+## 插件版本声明
+
+在 `manifest.json` 中用 `plugin_version` 声明插件自己的版本。游戏和功能插件都可用 `supported_app_versions` 声明支持的主程序版本，游戏插件还可用 `supported_game_versions` 声明支持的游戏版本。
+
+```json
+{
+  "plugin_version": "2.3.0",
+  "supported_app_versions": ["1.1.1", "2.*"],
+  "supported_game_versions": ["1.6.*"]
+}
+```
+
+每个版本列表中的条件满足任意一个即可。`1.1.1` 是精确版本，`1.6.*` 匹配 `1.6` 系列，`*` 匹配任意版本。省略字段或使用空列表表示未声明。游戏版本由适配器的 `detect_game_version(paths)` 或解析器的 `game_version` 提供，检测不到时仍会检查主程序版本。版本范围不符时用户可继续尝试安装，安装在下次启动验证成功后完成。`sdk_major` 不匹配、插件包损坏或启动验证失败时，主程序会报告原因并恢复安装前的状态。
 
 ## 功能特性
 
 - **完全解耦**：插件开发者无需获取主程序源码
 - **类型安全**：完整的类型提示支持
 - **双插件体系**：支持游戏插件和功能插件
+- **可扩展 Mod 身份**：SDK 2 提供 `ModIdentity` 和 `ModParserBase.get_mod_identity()`，
+  插件可定义稳定的复合身份键及依赖引用名，不要求存在特定 info 文件。
+
+## Mod 身份与来源（SDK 2）
+
+使用 ModIdentity 定义游戏身份键，ModSource(type, provider, item_id) 定义来源。
+二者共同生成不带来源后缀的 mod-v2 内部 ID。来源判断只读取 source；
+mod_type 保留游戏/UI 分类用途。解析器接收 source 参数并传给 Mod。
+
+~~~python
+from yh_mods_manager_sdk import Mod, ModIdentity, ModSource
+
+source = ModSource("workshop", "steam", "3384188692")
+identity = ModIdentity(("mygame-v2", logical_name, native_id))
+mod = Mod(id=identity.to_mod_id(source), original_id=logical_name,
+          identity=identity, source=source)
+~~~
+
+ModParserBase.get_mod_identity(mod) 可提供自定义身份，默认使用 original_id。
+_add_mod 在去重前生成 ID，不依赖特定 metadata 文件。
+reference_ids 可单独定义依赖引用；写回游戏使用原生元数据，不能解析内部 ID。
+
+方案采用 format_version=2，明文保存名称、身份键和结构化来源。
+移除旧 ID、旧方案和扁平来源字段的兼容与迁移逻辑，游戏插件需为 SDK 2 重新打包。
+游戏插件和功能插件的源码清单都须显式声明 `"sdk_major": 2`。插件包由当前 SDK 生成，其中的 `plugin_type` 和 `entry_point` 是必填字段。替换已启用的游戏插件或已启动的功能插件后，重启主程序应用新包。
+
+当前插件开发请安装经过交付检查的 SDK 2 wheel，从 `yh_mods_manager_sdk` 导入基类、类型和事件。
+游戏切换由 `get_subscribed_events` 订阅 `PluginEventType.GAME_CHANGED`，并在 `on_event` 处理。
+
+一次 Mod 操作提交后，`MOD_ENABLED` 与 `MOD_DISABLED` 按受影响的 Mod 发出。批量操作的
+`MOD_LIST_CHANGED` 与 `MOD_ORDER_CHANGED` 事件提供 `revision`、`mod_ids`、`enabled_order`
+和 `disabled_order`。只有单个 Mod 受影响时，汇总事件才会填充 `mod_id`。
+
+存档解析和导入方案生成使用 `SaveImportContextProtocol` 查询任务开始时的游戏路径、
+Mod、标识索引和元数据。后台任务在快照上工作，存档解析器通过返回值交付结果。
+扫描的元数据处理钩子接收本次扫描的 Mod 和元数据参数。管理器在扫描应用完成时一次性更新。
+
+解析器可把版本声明写入 `Mod.supported_versions`，由 `VersionCompatibilityAnalyzer`
+统一生成版本问题。游戏插件必须提供 `version_key` 或纯函数 `matches_version(当前版本, 支持版本)` 来定义比较规则。同一次扫描中的相同版本声明使用同一个比较结果。
+`IssueReport.details_key` 可指定翻译键，此时 `details` 提供格式化参数，由宿主界面翻译。
+
+主程序使用 `GameAdapter.launch_game(LaunchMethod, manager_collection)` 启动游戏。
+该入口先执行可选的 `prepare_for_launch`，准备成功后调用对应的原生或 Steam 启动方法。
+需要写入游戏配置的插件应为每种启动方式指定一处写入步骤。若直接调用原生或 Steam
+方法也需写入，则由两者共用一个写入入口。
+
+多个插件变体可在各自的源码清单中声明 `"source_dir": "../SharedGame"`，
+从同级目录共用实现。打包器将该目录的内容放入各变体的独立包，并使用变体清单。
+`source_dir` 为构建字段，路径范围限于插件目录及其同级目录。
+
+完整约定参阅主项目的 [Mod 身份扩展文档](../docs/Mod身份扩展.md)。
+
+## 游戏插件页面
+
+游戏适配器可通过 `get_pages(manager_collection)` 返回 `PluginPage(id, title, widget_factory)`，将页面放到主窗口导航中。
+首次选中页面时，宿主在界面线程调用 `widget_factory(context)`。工厂返回一个新的、无父级的 `QWidget`，由宿主管理。`before_mod_sort=True` 将页面入口放在 Mod 排序前面。
+切换游戏或修改游戏路径会销毁已创建的页面。使用 `context.create_toggle_lists(未启用标题, 已启用标题)` 可复用主程序的固定顺序双栏。控件的 `set_entries(未启用分组, 已启用分组, 选中 ID)` 接收由分组名和 `ToggleListEntry` 列表组成的分组，`toggle_requested` 传出条目 ID 列表和目标启用状态，`selection_changed` 传出选中 ID。
+
+插件页面可以编辑当前方案的 `game_options`。调用 `context.get_profile_options()` 获取设置和未保存状态，调用 `context.set_profile_options(options)` 更新待保存的设置，传入 `None` 撤销修改。页面可监听 `context.profile_options_changed`，并用 `context.save_profile()` 保存整个方案。适配器通过 `get_default_profile_options(paths)` 提供初始设置，从 `config_manager.get_active_profile()` 获取启动时要应用的已保存方案。
+
+游戏插件可以用 `get_profile_export(manager_collection)` 在 MOD 配置菜单提供一个额外的 JSON 导出入口。返回 `ProfileExport(title, write)`，其中 `write(name, profile, path)` 接收当前已保存方案，返回需要显示的提示文本或空字符串。
+
+`get_profile_import(manager_collection)` 可提供 `ProfileImporter(title, read)`，由 `read(path)` 返回方案名和已转换的 `ModProfile`。主程序负责方案命名冲突、缺失模组确认和保存。
+
+`get_game_setting_choices(manager_collection)` 可在游戏设置中添加选项。适配器用 `config_manager.get_game_setting(key, default)` 读取所选值。用户保存方案时，主程序调用 `on_profile_saved(manager_collection, name, profile)`。启动和导出时的内部保存由各自流程处理。
+页面可提供 `details_signal`。该函数从页面控件返回一个接收单个对象的 Qt 信号。发出 `ItemDetails(item=mod, sections=...)` 更新共享详情栏，发出 `None` 清除选中项。通过 `sections` 指定页面支持的区块，用户在详情面板设置中控制这些区块的显示。详情使用专用的展示项。填写页面内稳定的 `item.id` 可保存自定义标签、颜色、名称和备注。固定顺序的开关列表使用同一个 ID 时会同步显示自定义名称和颜色。
 
 ## 快速开始
 
@@ -90,6 +170,7 @@ from yh_mods_manager_sdk import (
     ModType,
     GamePaths,
     ModIDUtils,
+    ModSource,
     I18nProtocol,
     ManagerCollectionProtocol,
 )
@@ -105,7 +186,7 @@ class MyGameParser(ModParserBase):
     """
 
     def _parse_mod(self, mod_path: str, mod_type: ModType = ModType.LOCAL,
-                   workshop_id: Optional[str] = None) -> Optional[Mod]:
+                   source: Optional[ModSource] = None) -> Optional[Mod]:
         """解析单个Mod"""
         mod_info_path = os.path.join(mod_path, self.MOD_METADATA_FILE)
         if not os.path.exists(mod_info_path):
@@ -117,7 +198,7 @@ class MyGameParser(ModParserBase):
                 data = json.load(f)
 
             original_id = data.get("id", os.path.basename(mod_path))
-            mod_id = ModIDUtils.generate_mod_id(original_id, mod_type)
+            mod_id = ModIDUtils.generate_mod_id(original_id, source or ModSource())
 
             return Mod(
                 id=mod_id,
@@ -126,7 +207,7 @@ class MyGameParser(ModParserBase):
                 version=data.get("version", ""),
                 path=mod_path,
                 mod_type=mod_type,
-                workshop_id=workshop_id,
+                source=source or ModSource(),
                 depended_modules=data.get("dependencies", []),
             )
         except Exception as e:

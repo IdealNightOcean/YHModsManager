@@ -3,22 +3,121 @@ MOD更新表格组件
 展示MOD更新信息的表格，支持排序和增量更新
 """
 
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Dict, List
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QAbstractTableModel, QCollator, QEvent, QModelIndex, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QTableWidget, QTableWidgetItem, QWidget, QVBoxLayout,
-    QLabel, QHeaderView, QAbstractItemView, QFrame, QMenu
+    QTableView, QWidget, QVBoxLayout,
+    QLabel, QHeaderView, QAbstractItemView, QFrame, QMenu, QProgressBar, QStyle, QStyleOptionViewItem
 )
 
 from yh_mods_manager_sdk import Mod, ModType
-from services.steam_service import SteamModInfo
 from ui.i18n import tr
 from ui.styles import get_calculated_font_size, FontSize
+from yh_mods_manager_sdk.ui_enums import PropertyName
+from ui.ui_enums import LabelType, FrameType, TableType, MenuType
 
 
-class ModUpdateTable(QTableWidget):
+_NAME, _LOCAL_UPDATE, _STEAM_UPDATE, _TYPE, _ENABLED = range(5)
+
+
+class _UpdateModel(QAbstractTableModel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows: list[Mod] = []
+        self.positions: dict[str, int] = {}
+        self.local_times: dict[str, datetime] = {}
+        self.steam_times: dict[str, datetime] = {}
+        self._headers = [tr(key) for key in (
+            "mod_update_col_name", "mod_update_col_local", "mod_update_col_steam", "mod_update_col_type",
+            "mod_update_col_enabled",
+        )]
+        self._type_names = {kind: tr(key) for kind, key in (
+            (ModType.CORE, "mod_type_core"), (ModType.DLC, "mod_type_dlc"),
+            (ModType.WORKSHOP, "mod_type_workshop"), (ModType.LOCAL, "mod_type_local"),
+        )}
+        self._enabled_text = (tr("no"), tr("yes"))
+        self._unknown_time = tr("mod_update_unknown")
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if (orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole
+                and 0 <= section < len(self._headers)):
+            return self._headers[section]
+        return None
+
+    def _text(self, mod: Mod, column: int) -> str:
+        if column == _NAME:
+            return mod.display_name
+        if column in (_LOCAL_UPDATE, _STEAM_UPDATE):
+            local = column == _LOCAL_UPDATE
+            timestamp = (self.local_times if local else self.steam_times).get(mod.id)
+            if timestamp is not None:
+                return timestamp.strftime("%Y-%m-%d %H:%M")
+            return self._unknown_time if local else "--"
+        if column == _TYPE:
+            return self._type_names.get(mod.mod_type, self._type_names[ModType.LOCAL])
+        return self._enabled_text[mod.is_enabled]
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.rows):
+            return None
+        if role == Qt.ItemDataRole.DisplayRole:
+            return self._text(self.rows[index.row()], index.column())
+        return None
+
+    def column_samples(self, date: str) -> dict[int, Iterable[str]]:
+        return {
+            _LOCAL_UPDATE: (date, self._unknown_time),
+            _STEAM_UPDATE: (date, "--"),
+            _TYPE: self._type_names.values(),
+            _ENABLED: self._enabled_text,
+        }
+
+    def replace_rows(self, rows: list[Mod]):
+        self.beginResetModel()
+        self.rows = rows
+        self.positions = {mod.id: index for index, mod in enumerate(rows)}
+        self.endResetModel()
+
+    def sorted_rows(self, rows: list[Mod], column: int, descending: bool) -> list[Mod]:
+        if column in (_LOCAL_UPDATE, _STEAM_UPDATE):
+            times = self.local_times if column == _LOCAL_UPDATE else self.steam_times
+            unknown = float("-inf")
+
+            def key(mod):
+                timestamp = times.get(mod.id)
+                return timestamp.timestamp() if timestamp is not None else unknown
+        else:
+            collator = QCollator()
+            if column == _NAME:
+                def key(mod):
+                    return collator.sortKey(mod.display_name)
+            else:
+                labels = self._type_names.values() if column == _TYPE else self._enabled_text
+                ranks = {label: index for index, label in enumerate(sorted(labels, key=collator.sortKey))}
+
+                def key(mod):
+                    return ranks[self._text(mod, column)]
+        return sorted(rows, key=key, reverse=descending)
+
+    def refresh_column(self, column: int, rows: list[int]):
+        # Limit Qt notifications for a large change with many disjoint rows.
+        if len(rows) > 64:
+            self.dataChanged.emit(self.index(min(rows), column), self.index(max(rows), column))
+        else:
+            for row in rows:
+                index = self.index(row, column)
+                self.dataChanged.emit(index, index)
+
+
+class ModUpdateTable(QTableView):
     """MOD更新信息表格
     
     展示MOD的更新状态，支持：
@@ -27,66 +126,66 @@ class ModUpdateTable(QTableWidget):
     - 空数据状态提示
     """
 
-    COLUMN_NAME = 0
-    COLUMN_LOCAL_UPDATE = 1
-    COLUMN_STEAM_UPDATE = 2
-    COLUMN_TYPE = 3
-    COLUMN_ENABLED = 4
-
-    SORT_ORDER_ASC = True
-    SORT_ORDER_DESC = False
-
     open_local_folder_requested = pyqtSignal(str)
     open_workshop_requested = pyqtSignal(str)
     copy_mod_name_requested = pyqtSignal(str)
     copy_mod_id_requested = pyqtSignal(str)
 
-    def __init__(self, base_font_size: int = 12, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._base_font_size = base_font_size
-        self._mods: Dict[str, Mod] = {}
-        self.mod_types: Dict[str, ModType] = {}
-        self._steam_info: Dict[str, SteamModInfo] = {}
-        self._local_update_times: Dict[str, datetime] = {}
-        self.current_sort_column = self.COLUMN_LOCAL_UPDATE
-        self.current_sort_order = False
-        self._steam_monitor_enabled = True
-        self.is_first_load = True
+        self._sort_column = _LOCAL_UPDATE
+        self._sort_order = Qt.SortOrder.DescendingOrder
 
+        self._rows_model = _UpdateModel(self)
+        self.setModel(self._rows_model)
         self._setup_ui()
         self._connect_signals()
 
     def _setup_ui(self):
-        self.setColumnCount(5)
-        self.setHorizontalHeaderLabels([
-            tr("mod_update_col_name"),
-            tr("mod_update_col_local"),
-            tr("mod_update_col_steam"),
-            tr("mod_update_col_type"),
-            tr("mod_update_col_enabled")
-        ])
-
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setAlternatingRowColors(True)
-        self.verticalHeader().setVisible(False)
+        self.setWordWrap(False)
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.verticalHeader().hide()
 
         header = self.horizontalHeader()
-        header.setSectionResizeMode(self.COLUMN_NAME, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(self.COLUMN_LOCAL_UPDATE, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(self.COLUMN_STEAM_UPDATE, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(self.COLUMN_TYPE, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(self.COLUMN_ENABLED, QHeaderView.ResizeMode.ResizeToContents)
-
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(_NAME, QHeaderView.ResizeMode.Stretch)
         header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(self._sort_column, self._sort_order)
 
         self.setShowGrid(False)
-        self.apply_style()
+        self.setProperty(PropertyName.TABLE_TYPE.value, TableType.MOD_UPDATE.value)
 
-    def apply_style(self):
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._size_columns()
 
-        self.setProperty("tableType", "mod_update")
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if self.isVisible() and event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._size_columns()
+
+    def _size_columns(self):
+        header = self.horizontalHeader()
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.features = QStyleOptionViewItem.ViewItemFeature.HasDisplay
+        widest_digit = max("0123456789", key=option.fontMetrics.horizontalAdvance)
+        date = "0000-00-00 00:00".replace("0", widest_digit)
+        height = 0
+        for column, samples in self._rows_model.column_samples(date).items():
+            width = header.sectionSizeHint(column)
+            for sample in samples:
+                option.text = sample
+                size = self.style().sizeFromContents(QStyle.ContentsType.CT_ItemViewItem, option, QSize(), self)
+                width = max(width, size.width())
+                height = max(height, size.height())
+            header.resizeSection(column, width)
+        self.verticalHeader().setDefaultSectionSize(height)
 
     def _connect_signals(self):
         self.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
@@ -94,41 +193,30 @@ class ModUpdateTable(QTableWidget):
         self.customContextMenuRequested.connect(self._context_menu)
 
     def _on_header_clicked(self, column: int):
-        if self.current_sort_column == column:
-            self.current_sort_order = not self.current_sort_order
-        else:
-            self.current_sort_column = column
-            self.current_sort_order = True
-
-        self.sortByColumn(column,
-                          Qt.SortOrder.AscendingOrder if self.current_sort_order else Qt.SortOrder.DescendingOrder)
+        descending = column == self._sort_column and self._sort_order == Qt.SortOrder.AscendingOrder
+        self._sort_column = column
+        self._sort_order = Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder
+        self.horizontalHeader().setSortIndicator(column, self._sort_order)
+        self._size_columns()
+        self._replace_rows(self._rows_model.rows)
 
     # noinspection PyUnresolvedReferences
     def _context_menu(self, pos):
-        item = self.itemAt(pos)
-        if not item:
+        index = self.indexAt(pos)
+        if not index.isValid():
             return
-
-        row = item.row()
-        name_item = self.item(row, self.COLUMN_NAME)
-        if not name_item:
-            return
-
-        mod_id = name_item.data(Qt.ItemDataRole.UserRole)
+        mod = self._rows_model.rows[index.row()]
+        mod_id = mod.id
         if not mod_id:
             return
 
-        mod_type = self.mod_types.get(mod_id)
-        if not mod_type:
-            return
-
         menu = QMenu(self)
-        menu.setProperty("menuType", "context")
+        menu.setProperty(PropertyName.MENU_TYPE.value, MenuType.CONTEXT.value)
 
         open_folder_action = menu.addAction(tr("open_local_folder"))
         open_folder_action.triggered.connect(lambda: self.open_local_folder_requested.emit(mod_id))
 
-        if mod_type == ModType.WORKSHOP:
+        if mod.source.is_steam_workshop:
             open_workshop_action = menu.addAction(tr("open_workshop_page"))
             open_workshop_action.triggered.connect(lambda: self.open_workshop_requested.emit(mod_id))
 
@@ -142,219 +230,58 @@ class ModUpdateTable(QTableWidget):
 
         menu.exec(self.viewport().mapToGlobal(pos))
 
-    def set_steam_monitor_enabled(self, enabled: bool):
-        self._steam_monitor_enabled = enabled
-        self._refresh_steam_column_display()
+    def rowCount(self):
+        return self._rows_model.rowCount()
 
-    def set_rows_data(self, rows):
-        self.setUpdatesEnabled(False)
-        try:
-            self.setRowCount(len(rows))
+    def set_data(self, mods: list[Mod], local_times: dict[str, datetime]):
+        self._rows_model.local_times = local_times
+        self._rows_model.steam_times.clear()
+        self._replace_rows(mods)
 
-            type_map = {
-                ModType.CORE: tr("mod_type_core"),
-                ModType.DLC: tr("mod_type_dlc"),
-                ModType.WORKSHOP: tr("mod_type_workshop"),
-                ModType.LOCAL: tr("mod_type_local")
-            }
+    def _replace_rows(self, rows: list[Mod], *, sort: bool = True):
+        model = self._rows_model
+        selection = self.selectionModel().selectedRows()
+        selected = model.rows[selection[0].row()].id if selection else None
+        scroll = self.verticalScrollBar().value()
+        if sort and rows:
+            rows = model.sorted_rows(rows, self._sort_column, self._sort_order == Qt.SortOrder.DescendingOrder)
+        model.replace_rows(rows)
+        if (position := model.positions.get(selected)) is not None:
+            self.selectRow(position)
+        self.verticalScrollBar().setValue(scroll)
+        self.setEnabled(bool(rows))
 
-            for row_idx, row_data in enumerate(rows):
-                self.mod_types[row_data.mod_id] = row_data.mod_type
-
-                name_item = QTableWidgetItem(row_data.display_name)
-                name_item.setData(Qt.ItemDataRole.UserRole, row_data.mod_id)
-                self.setItem(row_idx, self.COLUMN_NAME, name_item)
-
-                local_text = row_data.local_time_text if row_data.local_time_text else tr("mod_update_unknown")
-                local_item = QTableWidgetItem(local_text)
-                local_item.setData(Qt.ItemDataRole.UserRole,
-                                   row_data.local_time.timestamp() if row_data.local_time else 0)
-                self.setItem(row_idx, self.COLUMN_LOCAL_UPDATE, local_item)
-
-                steam_text = row_data.steam_time_text if row_data.steam_time_text else "--"
-                steam_item = QTableWidgetItem(steam_text)
-                steam_item.setData(Qt.ItemDataRole.UserRole, row_data.steam_time)
-                self.setItem(row_idx, self.COLUMN_STEAM_UPDATE, steam_item)
-
-                type_text = type_map.get(row_data.mod_type, tr("mod_type_local"))
-                type_item = QTableWidgetItem(type_text)
-                self.setItem(row_idx, self.COLUMN_TYPE, type_item)
-
-                enabled_text = tr("yes") if row_data.is_enabled else tr("no")
-                enabled_item = QTableWidgetItem(enabled_text)
-                enabled_item.setData(Qt.ItemDataRole.UserRole, row_data.is_enabled)
-                self.setItem(row_idx, self.COLUMN_ENABLED, enabled_item)
-
-            if self.is_first_load:
-                self.sortByColumn(self.COLUMN_LOCAL_UPDATE, Qt.SortOrder.DescendingOrder)
-                self.current_sort_column = self.COLUMN_LOCAL_UPDATE
-                self.current_sort_order = False
-                self.is_first_load = False
-            else:
-                self.sortByColumn(self.current_sort_column,
-                                  Qt.SortOrder.AscendingOrder if self.current_sort_order else Qt.SortOrder.DescendingOrder)
-
-            self._update_empty_state()
-        finally:
-            self.setUpdatesEnabled(True)
-
-    def set_data(self, mods: List[Mod], steam_info: Dict[str, SteamModInfo] = None,
-                 local_update_times: Dict[str, datetime] = None):
-        self._mods = {mod.id: mod for mod in mods}
-        self._steam_info = steam_info or {}
-        self._local_update_times = local_update_times or {}
-        self._refresh_table()
-
-    def _refresh_table(self):
-        self.setRowCount(len(self._mods))
-
-        for row, (mod_id, mod) in enumerate(self._mods.items()):
-            self._set_row_data(row, mod)
-
-        self._update_empty_state()
-
-    def _set_row_data(self, row: int, mod: Mod):
-        name_item = QTableWidgetItem(mod.display_name)
-        name_item.setData(Qt.ItemDataRole.UserRole, mod.id)
-        self.setItem(row, self.COLUMN_NAME, name_item)
-
-        local_time = self._local_update_times.get(mod.id)
-        local_text = self._format_datetime(local_time) if local_time else tr("mod_update_unknown")
-        local_item = QTableWidgetItem(local_text)
-        local_item.setData(Qt.ItemDataRole.UserRole, local_time)
-        self.setItem(row, self.COLUMN_LOCAL_UPDATE, local_item)
-
-        if self._steam_monitor_enabled and mod.workshop_id:
-            steam_info = self._steam_info.get(mod.workshop_id)
-            steam_time = steam_info.update_time if steam_info else None
-            steam_text = self._format_datetime(steam_time) if steam_time else tr("mod_update_unknown")
-        else:
-            steam_text = "--"
-        steam_item = QTableWidgetItem(steam_text)
-        steam_item.setData(Qt.ItemDataRole.UserRole,
-                           steam_info.update_time if mod.workshop_id and (
-                               steam_info := self._steam_info.get(mod.workshop_id)) else None)
-        self.setItem(row, self.COLUMN_STEAM_UPDATE, steam_item)
-
-        type_text = self._get_mod_type_text(mod.mod_type)
-        type_item = QTableWidgetItem(type_text)
-        self.setItem(row, self.COLUMN_TYPE, type_item)
-
-        enabled_text = tr("yes") if mod.is_enabled else tr("no")
-        enabled_item = QTableWidgetItem(enabled_text)
-        enabled_item.setData(Qt.ItemDataRole.UserRole, mod.is_enabled)
-        self.setItem(row, self.COLUMN_ENABLED, enabled_item)
-
-    def _refresh_steam_column_display(self):
-        for row in range(self.rowCount()):
-            name_item = self.item(row, self.COLUMN_NAME)
-            if not name_item:
-                continue
-
-            mod_id = name_item.data(Qt.ItemDataRole.UserRole)
-            mod = self._mods.get(mod_id)
-            if not mod:
-                continue
-
-            steam_item = self.item(row, self.COLUMN_STEAM_UPDATE)
-            if not steam_item:
-                steam_item = QTableWidgetItem()
-                self.setItem(row, self.COLUMN_STEAM_UPDATE, steam_item)
-
-            if self._steam_monitor_enabled and mod.workshop_id:
-                steam_info = self._steam_info.get(mod.workshop_id)
-                steam_time = steam_info.update_time if steam_info else None
-                steam_text = self._format_datetime(steam_time) if steam_time else tr("mod_update_unknown")
-                steam_item.setData(Qt.ItemDataRole.UserRole, steam_time)
-            else:
-                steam_text = "--"
-                steam_item.setData(Qt.ItemDataRole.UserRole, None)
-            steam_item.setText(steam_text)
-
-    @staticmethod
-    def _get_mod_type_text(mod_type: ModType) -> str:
-        type_map = {
-            ModType.CORE: tr("mod_type_core"),
-            ModType.DLC: tr("mod_type_dlc"),
-            ModType.WORKSHOP: tr("mod_type_workshop"),
-            ModType.LOCAL: tr("mod_type_local")
-        }
-        return type_map.get(mod_type, tr("mod_type_local"))
-
-    @staticmethod
-    def _format_datetime(dt: datetime) -> str:
-        if not dt:
-            return ""
-        return dt.strftime("%Y-%m-%d %H:%M")
-
-    def _update_empty_state(self):
-        if self.rowCount() == 0:
-            self.setEnabled(False)
-        else:
-            self.setEnabled(True)
-
-    def update_mod_state(self, mod_id: str, is_enabled: bool):
-        for row in range(self.rowCount()):
-            name_item = self.item(row, self.COLUMN_NAME)
-            if name_item and name_item.data(Qt.ItemDataRole.UserRole) == mod_id:
-                enabled_item = self.item(row, self.COLUMN_ENABLED)
-                if enabled_item:
-                    enabled_item.setText(tr("yes") if is_enabled else tr("no"))
-                    enabled_item.setData(Qt.ItemDataRole.UserRole, is_enabled)
-                mod = self._mods.get(mod_id)
-                if mod:
-                    mod.is_enabled = is_enabled
-                break
-
-    def update_mod_local_time(self, mod_id: str, update_time: datetime):
-        for row in range(self.rowCount()):
-            name_item = self.item(row, self.COLUMN_NAME)
-            if name_item and name_item.data(Qt.ItemDataRole.UserRole) == mod_id:
-                local_item = self.item(row, self.COLUMN_LOCAL_UPDATE)
-                if local_item:
-                    local_item.setText(self._format_datetime(update_time))
-                    local_item.setData(Qt.ItemDataRole.UserRole, update_time)
-                self._local_update_times[mod_id] = update_time
-                break
-
-    def add_mod(self, mod: Mod, local_update_time: datetime = None):
-        if mod.id in self._mods:
+    def apply_changes(self, changed: set[str], removed: set[str]):
+        model = self._rows_model
+        if removed.isdisjoint(model.positions):
+            self._refresh_column(_ENABLED, changed)
             return
+        for mod_id in removed:
+            model.local_times.pop(mod_id, None)
+            model.steam_times.pop(mod_id, None)
+        self._replace_rows([mod for mod in model.rows if mod.id not in removed],
+                           sort=self._sort_column == _ENABLED and bool(changed))
 
-        self.setUpdatesEnabled(False)
-        try:
-            self._mods[mod.id] = mod
-            if local_update_time:
-                self._local_update_times[mod.id] = local_update_time
+    def refresh_names(self, mod_ids: set[str]):
+        self._refresh_column(_NAME, mod_ids)
 
-            self.insertRow(self.rowCount())
-            self._set_row_data(self.rowCount() - 1, mod)
-            self._update_empty_state()
-        finally:
-            self.setUpdatesEnabled(True)
+    def apply_steam_times(self, times: dict[str, datetime]):
+        model = self._rows_model
+        changed = {mod_id: timestamp for mod_id, timestamp in times.items() if mod_id in model.positions}
+        model.steam_times.update(changed)
+        self._refresh_column(_STEAM_UPDATE, changed)
 
-    def remove_mod(self, mod_id: str):
-        self.setUpdatesEnabled(False)
-        try:
-            for row in range(self.rowCount()):
-                name_item = self.item(row, self.COLUMN_NAME)
-                if name_item and name_item.data(Qt.ItemDataRole.UserRole) == mod_id:
-                    self.removeRow(row)
-                    if mod_id in self._mods:
-                        del self._mods[mod_id]
-                    if mod_id in self._local_update_times:
-                        del self._local_update_times[mod_id]
-                    break
-            self._update_empty_state()
-        finally:
-            self.setUpdatesEnabled(True)
+    def _refresh_column(self, column: int, mod_ids: Iterable[str]):
+        model = self._rows_model
+        rows = [model.positions[mod_id] for mod_id in mod_ids if mod_id in model.positions]
+        if rows:
+            if self._sort_column == column:
+                self._replace_rows(model.rows)
+            else:
+                model.refresh_column(column, rows)
 
     def clear_data(self):
-        self._mods.clear()
-        self._steam_info.clear()
-        self._local_update_times.clear()
-        self.setRowCount(0)
-        self._update_empty_state()
+        self.set_data([], {})
 
 
 class EmptyStateWidget(QWidget):
@@ -369,16 +296,13 @@ class EmptyStateWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._label = QLabel(tr("mod_update_empty"))
-        self._label.setProperty("labelType", "empty_message")
-        font = self._label.font()
+        label = QLabel(tr("mod_update_empty"))
+        label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.EMPTY_MESSAGE.value)
+        font = label.font()
         font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.LARGE))
-        self._label.setFont(font)
-        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self._label)
-
-    def set_message(self, message: str):
-        self._label.setText(message)
+        label.setFont(font)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label)
 
 
 class LoadingOverlay(QWidget):
@@ -399,13 +323,13 @@ class LoadingOverlay(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._container = QFrame()
-        self._container.setProperty("frameType", "loading_container")
+        self._container.setProperty(PropertyName.FRAME_TYPE.value, FrameType.LOADING_CONTAINER.value)
         container_layout = QVBoxLayout(self._container)
         container_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         container_layout.setSpacing(12)
 
         self._label = QLabel(tr("mod_update_loading"))
-        self._label.setProperty("labelType", "loading_label")
+        self._label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.LOADING_LABEL.value)
         font = self._label.font()
         font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.LARGE))
         self._label.setFont(font)
@@ -413,23 +337,37 @@ class LoadingOverlay(QWidget):
         container_layout.addWidget(self._label)
 
         self._status_label = QLabel()
-        self._status_label.setProperty("labelType", "status_label")
+        self._status_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.STATUS_LABEL.value)
         font = self._status_label.font()
         font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.MEDIUM))
         self._status_label.setFont(font)
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         container_layout.addWidget(self._status_label)
 
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setTextVisible(False)
+        self._progress_bar.setRange(0, 0)
+        self._progress_bar.setFixedWidth(220)
+        container_layout.addWidget(self._progress_bar, alignment=Qt.AlignmentFlag.AlignCenter)
+
         layout.addWidget(self._container)
 
     def show_overlay(self, message: str = None):
         if message:
             self._label.setText(message)
+        self._progress_bar.setRange(0, 0)
         self.show()
         self.raise_()
 
     def set_status(self, status: str):
         self._status_label.setText(status)
+
+    def set_progress(self, current: int, total: int):
+        if total > 0:
+            self._progress_bar.setRange(0, total)
+            self._progress_bar.setValue(max(0, min(current, total)))
+        else:
+            self._progress_bar.setRange(0, 0)
 
     def hide_overlay(self):
         self.hide()

@@ -8,6 +8,8 @@ from utils.icons import get_icon, get_svg_base64
 from ..i18n import tr
 from ..styles import get_ui_constant, get_calculated_font_size, FontSize
 from ..theme_manager import get_color
+from yh_mods_manager_sdk.ui_enums import PropertyName, ButtonType
+from ..ui_enums import LocalButtonType
 
 
 def _get_color_button_size() -> int:
@@ -23,6 +25,7 @@ class TagButton(QPushButton):
         self._base_font_size = base_font_size
         self._hover = False
         self._cached_size = None
+        self._border_radius = get_ui_constant('info_panel', 'tag_button_border_radius', 10)
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
@@ -63,12 +66,12 @@ class TagButton(QPushButton):
 
         painter.setBrush(bg_color)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRoundedRect(rect, self._border_radius, self._border_radius)
 
         if self._hover:
             painter.setPen(QPen(QColor(get_color('danger_hover')), 1))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect, 10, 10)
+            painter.drawRoundedRect(rect, self._border_radius, self._border_radius)
 
         text_color = QColor(get_color('white'))
         painter.setPen(text_color)
@@ -103,7 +106,7 @@ class ColorButton(QPushButton):
         self.setMaximumSize(self._size, self._size)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setProperty("buttonType", "color_picker")
+        self.setProperty(PropertyName.BUTTON_TYPE.value, LocalButtonType.COLOR_PICKER.value)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -138,7 +141,7 @@ class ClearColorButton(QPushButton):
         self.setMaximumSize(self._size, self._size)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setProperty("buttonType", "color_clear")
+        self.setProperty(PropertyName.BUTTON_TYPE.value, LocalButtonType.COLOR_CLEAR.value)
         self._update_icon()
 
     def _update_icon(self):
@@ -169,7 +172,7 @@ class AddColorButton(QPushButton):
         self.setMaximumSize(self._size, self._size)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setProperty("buttonType", "color_add")
+        self.setProperty(PropertyName.BUTTON_TYPE.value, LocalButtonType.COLOR_ADD.value)
         self._update_icon()
 
     def _update_icon(self):
@@ -190,17 +193,16 @@ class AddColorButton(QPushButton):
 
 
 class IssueBadgeButton(QPushButton):
-    def __init__(self, issue_status: ModIssueStatus, display_name: str, is_ignored: bool,
-                 base_font_size: int = 14, has_issue: bool = False, parent=None):
+    def __init__(self, issue_status: ModIssueStatus, base_font_size: int = 14, parent=None):
         super().__init__(parent)
         self._issue_status = issue_status
-        self._display_name = display_name
-        self._is_ignored = is_ignored
-        self._base_font_size = base_font_size
-        self._has_issue = has_issue
+        self._display_text = ""
+        self._is_ignored = False
+        self._has_issue = False
         self._hover = False
         self._cached_size = None
         self._icon_size = 14
+        self._border_radius = get_ui_constant('info_panel', 'tag_button_border_radius', 10)
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
@@ -210,13 +212,19 @@ class IssueBadgeButton(QPushButton):
         self.setFont(font)
 
         self.setFixedHeight(get_ui_constant('info_panel', 'tag_button_height', 24))
-        self._update_tooltip()
 
-    def _update_tooltip(self):
-        if self._is_ignored:
-            self.setToolTip(f"{tr('click_to_toggle_ignore')}\n{tr('unignore_issue')}")
-        else:
-            self.setToolTip(f"{tr('click_to_toggle_ignore')}\n{tr('ignore_issue')}")
+    def set_issue_state(self, display_name: str, ignored: bool, has_issue: bool):
+        suffix = f" ({tr('issue_ignored')})" if ignored else ""
+        text = f"{display_name}{suffix}"
+        if text != self._display_text:
+            self._display_text = text
+            self._cached_size = None
+            self.updateGeometry()
+        self._is_ignored = ignored
+        self._has_issue = has_issue
+        action = tr("unignore_issue" if ignored else "ignore_issue")
+        self.setToolTip(f"{tr('click_to_toggle_ignore')}\n{action}")
+        self.update()
 
     def _get_icon_info(self):
         if self._is_ignored:
@@ -226,29 +234,10 @@ class IssueBadgeButton(QPushButton):
         else:
             return 'eye_light', 'primary'
 
-    def set_ignored(self, ignored: bool):
-        self._is_ignored = ignored
-        self._cached_size = None
-        self._update_tooltip()
-        self.update()
-
-    def set_has_issue(self, has_issue: bool):
-        self._has_issue = has_issue
-        self._cached_size = None
-        self.update()
-
-    def issue_status(self) -> ModIssueStatus:
-        return self._issue_status
-
-    def is_ignored(self) -> bool:
-        return self._is_ignored
-
     def sizeHint(self):
         if self._cached_size is None:
             fm = QFontMetrics(self.font())
-            suffix = f" ({tr('issue_ignored')})" if self._is_ignored else ""
-            text = f"{self._display_name}{suffix}"
-            text_width = fm.horizontalAdvance(text)
+            text_width = fm.horizontalAdvance(self._display_text)
             icon_width = self._icon_size + 4
             height = get_ui_constant('info_panel', 'tag_button_height', 24)
             self._cached_size = QSize(text_width + icon_width + 16, height)
@@ -288,11 +277,11 @@ class IssueBadgeButton(QPushButton):
 
         painter.setBrush(bg_color)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRoundedRect(rect, self._border_radius, self._border_radius)
 
         painter.setPen(QPen(border_color, 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRoundedRect(rect, self._border_radius, self._border_radius)
 
         icon_name, icon_color_key = self._get_icon_info()
         icon_color = get_color(icon_color_key)
@@ -307,12 +296,9 @@ class IssueBadgeButton(QPushButton):
         painter.setPen(text_color)
         painter.setFont(self.font())
 
-        suffix = f" ({tr('issue_ignored')})" if self._is_ignored else ""
-        display_text = f"{self._display_name}{suffix}"
-
         text_left = 6 + self._icon_size + 4
         text_rect = rect.adjusted(text_left, 0, -6, 0)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, display_text)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._display_text)
 
     def enterEvent(self, event):
         self._hover = True

@@ -1,0 +1,24 @@
+name: Python checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  runtime-checks:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check dependencies
+        run: python -m pip check
+      - name: Check Python syntax
+        run: python -m compileall -q main.py core plugin_system services ui utils workers yh_mods_manager_sdk scripts
+      - name: Run critical regression tests
+        run: python -m unittest discover -s tests/regression -v

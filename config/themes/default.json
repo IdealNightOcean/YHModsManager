@@ -102,43 +102,5 @@
     "progress_bar": 6,
     "tab": 6,
     "badge": 8
-  },
-  "badge": {
-    "type_core": {
-      "background": "game_base",
-      "text": "white",
-      "border": "none",
-      "font_weight": "bold"
-    },
-    "type_dlc": {
-      "background": "official_dlc",
-      "text": "white",
-      "border": "none",
-      "font_weight": "bold"
-    },
-    "type_workshop": {
-      "background": "workshop_mod",
-      "text": "white",
-      "border": "none",
-      "font_weight": "bold"
-    },
-    "type_local": {
-      "background": "surface_lighter",
-      "text": "text_secondary",
-      "border": "border",
-      "font_weight": "normal"
-    },
-    "version": {
-      "background": "surface_lighter",
-      "text": "text_secondary",
-      "border": "border",
-      "font_weight": "normal"
-    },
-    "author": {
-      "background": "surface_lighter",
-      "text": "text_secondary",
-      "border": "border",
-      "font_weight": "normal"
-    }
   }
 }

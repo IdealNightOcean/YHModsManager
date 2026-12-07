@@ -24,10 +24,17 @@ concurrency:
 jobs:
   # Build job
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Set up Python for release manifest
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate update manifest from published assets
+        run: python scripts/update_release_manifest.py --from-release
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Build with Jekyll

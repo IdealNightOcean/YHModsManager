@@ -1,254 +1,289 @@
-import logging
-from typing import List
+from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from typing import List, TYPE_CHECKING
+
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMessageBox
 
-from core.event_bus import get_event_bus
-from core.manager_collection import get_manager_collection
-from plugin_system import get_plugin_loader
-from yh_mods_manager_sdk import ListType, ModIssueStatus
+from core.dependency_resolver import DependencyCycleError
+from core.game_session import SessionToken
+from ui.dialogs.dependency_choices_dialog import review_dependency_choices
+from ui.dialogs.profile_change_dialog import ProfileConflictModel, show_profile_changes
+from ui.dialogs.validation_result_dialog import ValidationIssue, ValidationResultDialog
+from yh_mods_manager_sdk import ListType, Mod, ModIssueStatus
 from yh_mods_manager_sdk.enum_extension import EnumExtension, get_issue_extension
 from ui.i18n import tr
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .profile_mixin import ProfilePreviewState
+
+_DISABLE_PREVIEW_LIMIT = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _SortUndo:
+    session_token: SessionToken
+    profile_name: str
+    previous_order: list[str]
+    sorted_order: list[str]
 
 
 class ModOperationsMixin:
+    _last_sort: _SortUndo | None = None
+
+    @staticmethod
+    def _selected_mod_ids(list_widget) -> List[str]:
+        return [item.mod.id for item in list_widget.selected_items_in_order()]
+
     def _enable_selected_mods(self):
-        mod_ids = self._mod_operations.get_selected_mod_ids(self.disabled_list)
-        self._enable_mods(mod_ids)
+        self._enable_mods(self._selected_mod_ids(self.disabled_list))
 
     def _on_disabled_double_click(self, item):
         if item:
             self._enable_mods([item.mod.id])
 
-    def _enable_mods(self, mod_ids: List[str], insert_pos: int = -1):
-        result = self.mod_service.enable_mods(mod_ids, insert_pos)
-        self._refresh_lists_for_mod_change(result.affected_mods, enable=True, insert_pos=insert_pos)
-        self._sync_enabled_order_from_ui()
-        self._invalidate_dependency_cache()
-        self._auto_validate_load_order()
-        self._update_dependency_lines()
-        self._mark_unsaved()
+    def _enable_mods(self, mod_ids: List[str]):
+        self._show_mod_move(self.mod_service.enable_mods(mod_ids), ListType.ENABLED)
 
-        event_bus = get_event_bus()
-        for mod_id in result.affected_mods:
-            event_bus.emit_mod_state_changed(mod_id, True, source="main_window")
-
-    def _disable_mods(self, mod_ids: List[str], insert_pos: int = -1):
-        result = self.mod_service.disable_mods(mod_ids, insert_pos)
-        self._refresh_lists_for_mod_change(result.affected_mods, enable=False, insert_pos=insert_pos)
-        self._invalidate_dependency_cache()
-        self._auto_validate_load_order()
-        self._update_dependency_lines()
-        self._mark_unsaved()
-
-        event_bus = get_event_bus()
-        for mod_id in result.affected_mods:
-            event_bus.emit_mod_state_changed(mod_id, False, source="main_window")
-
-    def _refresh_lists_for_mod_change(self, affected_mod_ids: List[str], enable: bool, insert_pos: int = -1):
-        if not affected_mod_ids:
-            return
-
-        with self._batch_update_both_lists():
-            self._mod_operations.move_items_between_lists(affected_mod_ids, enable, insert_pos)
-
-        first_mod = self.mod_service.get_mod_by_id(affected_mod_ids[0])
-        if first_mod:
-            self._update_info_panel(first_mod)
-
-    def _update_all_enabled_mods_status(self):
-        with self._batch_update_context(self.enabled_list):
-            self._mod_operations.update_items_display(self.enabled_list)
+    def _disable_mods(self, mod_ids: List[str]):
+        if self._confirm_disable_dependencies(mod_ids):
+            self._show_mod_move(self.mod_service.disable_mods(mod_ids), ListType.DISABLED)
 
     def _disable_selected_mods(self):
-        mod_ids = self._mod_operations.get_selected_mod_ids(self.enabled_list)
-        self._disable_mods(mod_ids)
+        self._disable_mods(self._selected_mod_ids(self.enabled_list))
 
     def _on_enabled_double_click(self, item):
         if item:
             self._disable_mods([item.mod.id])
 
-    def _on_mods_moved_to_enabled(self, mod_ids: List[str], _source_type: ListType, drop_pos: int):
-        try:
-            self._enable_mods(mod_ids, drop_pos)
-        except RuntimeError as e:
-            logger.warning(f"Failed to enable mods {mod_ids}: {e}")
+    def _on_mods_dropped(self, mod_ids: List[str], target: ListType, before_id: str | None):
+        if target == ListType.DISABLED and not self._confirm_disable_dependencies(mod_ids):
+            return
+        self._show_mod_move(self.mod_service.move_mods(mod_ids, target, before_id), target)
 
-    def _on_mods_moved_to_disabled(self, mod_ids: List[str], _source_type: ListType, drop_pos: int):
+    def _confirm_disable_dependencies(self, mod_ids):
+        resolver = self.mod_service.resolver
+        if not resolver:
+            return True
+        previous = self.mod_service.enabled_mod_order
+        impacts = resolver.disable_impacts(previous, mod_ids)
+        if not impacts:
+            return True
+        details = self._describe_missing_dependencies(resolver, impacts)
+        summary = [tr("dependency_disable_message"), "", *details[:_DISABLE_PREVIEW_LIMIT]]
+        if len(details) > _DISABLE_PREVIEW_LIMIT:
+            summary.extend(("", tr("validation_issues_count").format(len(details))))
+        dialog = QMessageBox(QMessageBox.Icon.Question, tr("dependency_disable_title"), "\n".join(summary),
+                              QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        if len(details) > _DISABLE_PREVIEW_LIMIT:
+            dialog.setDetailedText("\n".join(details))
         try:
-            insert_pos = min(drop_pos, len(self.mod_service.disabled_mod_order))
-            self._disable_mods(mod_ids, insert_pos)
-        except RuntimeError as e:
-            logger.warning(f"Failed to disable mods {mod_ids}: {e}")
-
-    def _reorder_disabled_list(self):
-        self.disabled_list.setUpdatesEnabled(False)
-        self.disabled_list.blockSignals(True)
-        try:
-            new_order = self._mod_operations.reorder_list(ListType.DISABLED)
+            accepted = dialog.exec() == QMessageBox.StandardButton.Yes
         finally:
-            self.disabled_list.blockSignals(False)
-            self.disabled_list.setUpdatesEnabled(True)
-            self.disabled_list.viewport().update()
-        self.mod_service.reorder_disabled_mods(new_order)
+            dialog.deleteLater()
+        return accepted and resolver is self.mod_service.resolver and previous == self.mod_service.enabled_mod_order
 
-    def _sync_enabled_order_from_ui(self):
-        new_order = self._mod_operations.reorder_list(ListType.ENABLED)
-        self.mod_service.reorder_enabled_mods(new_order)
+    @staticmethod
+    def _describe_missing_dependencies(resolver, missing):
+        return [tr("dependency_missing", resolver.mods[mod_id].display_name, ", ".join(references))
+                for mod_id, references in missing.items()]
 
-    def _reorder_enabled_list(self):
-        self.enabled_list.setUpdatesEnabled(False)
-        self.enabled_list.blockSignals(True)
-        try:
-            new_order = self._mod_operations.reorder_list(ListType.ENABLED)
-        finally:
-            self.enabled_list.blockSignals(False)
-            self.enabled_list.setUpdatesEnabled(True)
-            self.enabled_list.viewport().update()
-        self.mod_service.reorder_enabled_mods(new_order)
-        self._auto_validate_load_order()
-        self._update_dependency_lines()
-        self._mark_unsaved()
+    def _show_mod_move(self, result, target: ListType, *, select: bool = True):
+        change = result.change
+        if change is None:
+            return
+
+        self._refresh_mod_lists(change.enabled_order_changed, change.disabled_order_changed,
+                                selection=(target, result.affected_mods) if select else None)
 
     def _enable_all_mods(self):
-        mod_ids = self._mod_operations.get_unenabled_mod_ids()
-        if mod_ids:
-            self._enable_mods(mod_ids)
-            self._refresh_disabled_list()
+        self._show_mod_move(self.mod_service.enable_all_mods(), ListType.ENABLED, select=False)
 
     def _disable_all_mods(self):
-        self.mod_service.disable_all_mods()
-        self._refresh_enabled_list()
-        self._refresh_disabled_list()
-        self._update_status()
-        self._invalidate_dependency_cache()
-        self._update_dependency_lines()
+        self._show_mod_move(self.mod_service.disable_all_mods(), ListType.DISABLED, select=False)
 
     def _move_mod_up(self):
-        if not self._mod_operations.move_mod_up():
-            return
-        self.enabled_list.viewport().update()
-        self._reorder_enabled_list()
+        self._move_selected_mods(-1)
 
     def _move_mod_down(self):
-        if not self._mod_operations.move_mod_down():
-            return
-        self.enabled_list.viewport().update()
-        self._reorder_enabled_list()
+        self._move_selected_mods(1)
+
+    def _move_selected_mods(self, step: int):
+        selected = self._selected_mod_ids(self.enabled_list)
+        visible_ids = {
+            item.mod.id for row in range(self.enabled_list.count())
+            if not (item := self.enabled_list.item(row)).isHidden()
+        }
+        if self.mod_service.move_selected_mods(selected, visible_ids, step):
+            self._refresh_mod_lists(True, False, selection=(ListType.ENABLED, selected))
 
     def _simple_sort(self):
-        if not self.mod_service.resolver:
+        preview = self._profile_preview_state()
+        if preview.resolver is None:
             QMessageBox.warning(self, tr("error_title"), tr("please_scan_first"))
             return
-        reply = QMessageBox.question(self, tr("confirm_sort_title"), tr("confirm_sort_message"),
-                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                     QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
+        current = self._snapshot_current_profile()
+        if current is None:
             return
 
-        manager_collection = get_manager_collection()
-        all_mods = self.mod_service.all_mods
-
-        sort_providers = []
-        if self.game_adapter:
-            sort_providers.append(self.game_adapter)
-        sort_providers.extend(get_plugin_loader().get_available_feature_plugins().values())
-
-        sorted = False
-        for provider in sort_providers:
-            custom_result = provider.custom_topological_sort(all_mods, manager_collection)
-            if custom_result is not None:
-                sorted_ids = [mod.id for mod in custom_result]
-                self.mod_service.reorder_enabled_mods(sorted_ids)
-                sorted = True
-                break
-
-        if not sorted:
-            success, sorted_ids, error = self.mod_service.sort_topologically()
-            if not success:
-                QMessageBox.warning(self, tr("sort_error"), error)
+        previous = preview.enabled_order
+        enabled = set(previous)
+        desired = self._game_session.get_plugin_sort_order(previous)
+        if preview != self._profile_preview_state():
+            return
+        if desired is None:
+            try:
+                desired, _ = preview.resolver.topological_sort(previous)
+            except ValueError as error:
+                message = str(error)
+                if isinstance(error, DependencyCycleError):
+                    message = f"{tr('msg_circular_dependency')} {' → '.join(error.cycle_path)}"
+                QMessageBox.warning(self, tr("sort_error"), message)
                 return
+        if desired == previous:
+            self.status_bar.showMessage(tr("profile_change_none"))
+            return
 
-        self._refresh_enabled_list()
-        self._auto_validate_load_order()
+        ordered = iter(desired)
+        candidate = replace(current, mod_order=[next(ordered) if mod_id in enabled else mod_id
+                                                for mod_id in current.mod_order])
+        if not show_profile_changes(self, tr("confirm_sort_title"), current, candidate, action=tr("profile_sort_apply")):
+            return
+        if not self._record_order_checkpoint(preview, "sort", current):
+            return
+        if not self.mod_service.reorder_enabled_mods(desired):
+            return
+        self._last_sort = _SortUndo(preview.session_token, preview.profile_name, previous, desired)
+        self._refresh_mod_lists(True, False)
         self.status_bar.showMessage(tr("sort_completed"))
-        self._mark_unsaved()
+
+    def _undo_simple_sort(self):
+        undo = self._last_sort
+        if (undo is not None and undo.session_token == self._game_session.token
+                and undo.profile_name == self.current_profile_name
+                and undo.sorted_order == self.mod_service.enabled_mod_order
+                and self.mod_service.reorder_enabled_mods(undo.previous_order)):
+            self._last_sort = None
+            self._refresh_mod_lists(True, False)
+            self.status_bar.showMessage(tr("profile_sort_undone"))
+            return
+        QMessageBox.information(self, tr("profile_sort_undo"), tr("profile_sort_undo_unavailable"))
 
     def _check_issues(self):
         if not self.mod_service.resolver:
             QMessageBox.warning(self, tr("error_title"), tr("please_scan_first"))
             return
-        result, _ = self.mod_service.validate_all()
-        self._run_dynamic_error_checks()
-        self._refresh_list_items()
-        self._update_status()
+        self._validate_debouncer.cancel()
+        self._show_issue_results_when_ready = self._refresh_mod_validation()
+        if not self._show_issue_results_when_ready:
+            self._show_issues_dialog()
 
-        enabled_order = self.mod_manager.enabled_mod_order
-        all_issues = self._collect_enabled_mod_issues(enabled_order)
-
-        if not all_issues:
+    def _show_issues_dialog(self):
+        enabled = self.mod_service.get_enabled_mods()
+        issues = self._collect_enabled_mod_issues(enabled)
+        if not issues:
             QMessageBox.information(self, tr("validation_result"), tr("no_issues_found"))
-        else:
-            from PyQt6.QtCore import QTimer
-            from ui.dialogs.validation_result_dialog import ValidationResultDialog
-            QTimer.singleShot(100, lambda: ValidationResultDialog.show_errors(all_issues, self.base_font_size, self,
-                                                                              enabled_order))
+            return
+        preview = self._profile_preview_state()
+        can_repair = any(mod.has_issue(ModIssueStatus.ORDER_ERROR) or
+                         mod.has_issue(ModIssueStatus.MISSING_DEPENDENCIES) for mod in enabled)
+        requested = ValidationResultDialog.review(issues, self.base_font_size, self, allow_repair=can_repair)
+        if requested and preview == self._profile_preview_state():
+            self._repair_dependencies()
 
-    def _collect_enabled_mod_issues(self, enabled_order: List[str]) -> List[str]:
+    def _record_order_checkpoint(self, preview: ProfilePreviewState, reason, profile):
+        if preview != self._profile_preview_state():
+            return False
+        if self.config_manager.record_profile_checkpoint(preview.profile_name, reason, profile):
+            return True
+        QMessageBox.warning(self, tr("error_title"), tr("profile_history_save_failed"))
+        return False
+
+    def _repair_dependencies(self):
+        preview = self._profile_preview_state()
+        resolver = preview.resolver
+        if resolver is None:
+            return
+        before = self._snapshot_current_profile()
+        if before is None:
+            return
+        previous = preview.enabled_order
+        selections = {}
+        try:
+            while (plan := resolver.plan_repair(previous, selections)).choices:
+                chosen = review_dependency_choices(self, plan.choices, resolver.mods)
+                if not chosen or preview != self._profile_preview_state():
+                    return
+                selections.update(chosen)
+        except DependencyCycleError as error:
+            names = [resolver.mods[mod_id].display_name for mod_id in error.cycle_path]
+            QMessageBox.warning(self, tr("dependency_repair"), f"{tr('msg_circular_dependency')} {' → '.join(names)}")
+            return
+
+        details = self._describe_missing_dependencies(resolver, plan.missing)
+        conflicts = None
+        if plan.conflicts:
+            names = {mod_id: resolver.mods[mod_id].display_name for mod_id in plan.order}
+            conflicts = ProfileConflictModel(plan.conflicts, names)
+        after = self.mod_service.manager.snapshot_profile(before, enabled_order=plan.order)
+        action = tr("dependency_apply_repair") if plan.order != previous else None
+        if not show_profile_changes(self, tr("dependency_repair"), before, after,
+                                    details=details, conflicts=conflicts, action=action):
+            return
+        if action is None or not self._record_order_checkpoint(preview, "repair", before):
+            return
+        self._show_mod_move(self.mod_service.apply_dependency_repair(plan.order), ListType.ENABLED, select=False)
+
+    @staticmethod
+    def _collect_enabled_mod_issues(enabled_mods: list[Mod]) -> list[ValidationIssue]:
         issues = []
-        mod_cache = {mod.id: mod for mod in self.mod_manager.all_mods}
         status_extension = get_issue_extension()
 
-        for mod_id in enabled_order:
-            mod = mod_cache.get(mod_id)
-            if not mod or mod.issue_status == ModIssueStatus.NORMAL:
+        for position, mod in enumerate(enabled_mods, 1):
+            if not mod.issue_status_set:
                 continue
 
             for issue_type in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
-                if mod.has_visible_issue(issue_type):
-                    label = status_extension.get_issue_label_key(issue_type)
-                    details = mod.get_issue_details(issue_type)
-                    if details:
-                        if issue_type == ModIssueStatus.MISSING_DEPENDENCIES:
-                            deps_str = ", ".join(details)
-                            issues.append(f"[{mod_id}]'{mod.display_name}': {label} ({deps_str})")
-                        else:
-                            for detail in details:
-                                issues.append(f"[{mod_id}]'{mod.display_name}': {detail}")
-                    else:
-                        issues.append(f"[{mod_id}]'{mod.display_name}': {label}")
+                if not mod.has_visible_issue(issue_type):
+                    continue
+                label = tr(status_extension.get_issue_label_key(issue_type))
+                details = mod.get_issue_details(issue_type)
+                if not details:
+                    details = [label]
+                elif issue_type == ModIssueStatus.MISSING_DEPENDENCIES:
+                    details = [f"{label} ({', '.join(details)})"]
+                issues.extend(ValidationIssue(position, mod.display_name, detail) for detail in details)
 
         return issues
-
-    def _run_dynamic_error_checks(self):
-        manager_collection = get_manager_collection()
-        all_mods = self.mod_service.all_mods
-        game_metadata = self._game_metadata_manager.get_metadata()
-
-        if not game_metadata:
-            return
-
-        if self.game_adapter:
-            try:
-                self.game_adapter.dynamic_error_check(all_mods, game_metadata, manager_collection)
-            except Exception as e:
-                logger.error(f"Game adapter dynamic_error_check failed: {e}")
-
-        for feature_plugin in get_plugin_loader().get_available_feature_plugins().values():
-            try:
-                feature_plugin.dynamic_error_check(all_mods, game_metadata, manager_collection)
-            except Exception as e:
-                logger.error(f"Feature plugin dynamic_error_check failed: {e}")
 
     def _auto_validate_load_order(self):
         self._validate_debouncer.trigger()
 
     def _do_auto_validate_load_order(self):
-        if not self.mod_service.resolver:
-            return
-        self.mod_service.validate_all()
-        self._run_dynamic_error_checks()
-        self._refresh_list_items()
+        scheduled = self._refresh_mod_validation()
+        if self._show_issue_results_when_ready and not scheduled:
+            self._show_issue_results_when_ready = False
+            self._show_issues_dialog()
+
+    def _refresh_mod_validation(self) -> bool:
+        if self.mod_service.resolver is None:
+            return False
+        changed = self.mod_service.refresh_diagnostics(self._describe_order_error)
+        scheduled = self._schedule_plugin_analysis()
+        if changed:
+            self._refresh_mod_issues()
+        return scheduled
+
+    def _refresh_mod_issues(self):
+        self.info_panel.refresh_issue_badges()
+        self._invalidate_plugin_highlights()
+        self._update_issue_sensitive_lists()
         self._update_status()
+
+    @staticmethod
+    def _describe_order_error(violation):
+        key = "error_should_load_before" if violation.relation == "before" else "error_should_load_after"
+        return tr(key).format(violation.mod_name, violation.target_original_id)

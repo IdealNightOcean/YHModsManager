@@ -2,7 +2,8 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel, QComboBox, QPushButton
 
 from ..i18n import tr
-from ..styles import refresh_widgets_style
+from ..styles import refresh_widgets_style, get_ui_constant
+from yh_mods_manager_sdk.ui_enums import PropertyName, ButtonType
 
 
 class ProfileBar(QWidget):
@@ -19,33 +20,33 @@ class ProfileBar(QWidget):
 
     def _init_ui(self):
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 5)
+        layout.setContentsMargins(0, 0, 0, get_ui_constant('profile_bar', 'bottom_margin', 5))
 
         layout.addWidget(QLabel(tr("profile_scheme")))
 
         self.profile_combo = QComboBox()
-        self.profile_combo.setMinimumWidth(200)
+        self.profile_combo.setMinimumWidth(get_ui_constant('profile_bar', 'profile_combo_min_width', 200))
         self.profile_combo.currentTextChanged.connect(self._on_profile_changed)
         layout.addWidget(self.profile_combo)
 
         self.new_btn = QPushButton(tr("new_profile"))
         self.new_btn.clicked.connect(self.new_profile_clicked.emit)
-        self.new_btn.setProperty("buttonType", "standard")
+        self.new_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
         layout.addWidget(self.new_btn)
 
         self.save_btn = QPushButton(tr("save"))
         self.save_btn.clicked.connect(self.save_profile_clicked.emit)
-        self.save_btn.setProperty("buttonType", "standard")
+        self.save_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
         layout.addWidget(self.save_btn)
 
         self.rename_btn = QPushButton(tr("rename"))
         self.rename_btn.clicked.connect(self.rename_profile_clicked.emit)
-        self.rename_btn.setProperty("buttonType", "standard")
+        self.rename_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
         layout.addWidget(self.rename_btn)
 
         self.delete_btn = QPushButton(tr("delete"))
         self.delete_btn.clicked.connect(self.delete_profile_clicked.emit)
-        self.delete_btn.setProperty("buttonType", "standard")
+        self.delete_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
         layout.addWidget(self.delete_btn)
         layout.addStretch()
 
@@ -63,9 +64,6 @@ class ProfileBar(QWidget):
             if index >= 0:
                 self.profile_combo.setCurrentIndex(index)
         self.profile_combo.blockSignals(False)
-
-    def get_current_profile_name(self) -> str:
-        return self.profile_combo.currentText()
 
     def set_current_profile(self, profile_name: str):
         self.profile_combo.blockSignals(True)

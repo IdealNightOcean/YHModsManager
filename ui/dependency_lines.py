@@ -1,18 +1,20 @@
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, TYPE_CHECKING
 
-from PyQt6.QtCore import QTimer
 from PyQt6.QtCore import Qt, QPoint, QRect, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QPolygon, QFont, QBrush
 from PyQt6.QtWidgets import (
-    QListWidget, QWidget, QSizePolicy
+    QListWidgetItem, QWidget, QSizePolicy
 )
 
-from yh_mods_manager_sdk import ListType
-from utils.debouncer import Debouncer
 from .i18n import tr
 from .styles import get_ui_constant, get_calculated_font_size, FontSize
 from .theme_manager import get_color, get_dependency_colors, get_border_radius
+
+if TYPE_CHECKING:
+    from .draggable_list import DraggableListWidget
 
 _dependency_lines_config_cache: Optional[Dict] = None
 _legend_config_cache: Optional[Dict] = None
@@ -25,13 +27,9 @@ def _get_dependency_lines_config():
         return _dependency_lines_config_cache
 
     _dependency_lines_config_cache = {
-        'item_height': get_ui_constant('dependency_lines', 'item_height', 40),
         'line_width': get_ui_constant('dependency_lines', 'line_width', 0.8),
         'highlight_line_width': get_ui_constant('dependency_lines', 'highlight_line_width', 1.6),
-        'default_alpha': get_ui_constant('dependency_lines', 'default_alpha', 200),
         'highlight_alpha': get_ui_constant('dependency_lines', 'highlight_alpha', 255),
-        'line_offset_step': get_ui_constant('dependency_lines', 'line_offset_step', 6),
-        'info_box_margin': get_ui_constant('dependency_lines', 'info_box_margin', 50),
         'max_line_area_width': get_ui_constant('dependency_lines', 'max_line_area_width', 56),
         'scrollbar_width': get_ui_constant('dependency_lines', 'scrollbar_width', 10),
         'scrollbar_margin': get_ui_constant('dependency_lines', 'scrollbar_margin', 4),
@@ -56,78 +54,27 @@ def _get_legend_config():
 
 
 @dataclass
-class DependencyLine:
-    source_id: str
-    target_id: str
-    source_row: int
-    target_row: int
+class DependencyLineGroup:
     color: QColor
-    offset_index: int = 0
-    source_offset: int = 0
-    target_offset: int = 0
-    is_wrong_order: bool = False
-
-
-class DependencyColorManager:
-    def __init__(self):
-        self._color_map: Dict[str, QColor] = {}
-        self._color_index = 0
-
-    @staticmethod
-    def get_dependency_colors() -> List[str]:
-        return get_dependency_colors()
-
-    def get_color_for_mod(self, mod_id: str) -> QColor:
-        if mod_id not in self._color_map:
-            colors = self.get_dependency_colors()
-            color_hex = colors[self._color_index % len(colors)]
-            self._color_map[mod_id] = QColor(color_hex)
-            self._color_index += 1
-        return self._color_map[mod_id]
-
-    def get_all_colors(self) -> Dict[str, QColor]:
-        return self._color_map.copy()
-
-    def clear(self):
-        self._color_map.clear()
-        self._color_index = 0
-
-    def rebuild(self, source_mod_ids: List[str]):
-        self.clear()
-        for mod_id in source_mod_ids:
-            self.get_color_for_mod(mod_id)
+    offset_index: int
+    branches: dict[str, int]
 
 
 class ModHighlightMixin:
     def __init__(self):
         self._highlight_mod_id: Optional[str] = None
         self._selected_mod_id: Optional[str] = None
-        self._list_widget: Optional[QListWidget] = None
+
+    def _has_selected_row(self) -> bool:
+        return False
 
     def set_highlight_mod(self, mod_id: Optional[str], is_selected: bool = False):
         if is_selected:
             self._selected_mod_id = mod_id
-            self._highlight_mod_id = mod_id
-        else:
-            if mod_id is None:
-                # 掠过空白处时，只清除高亮，不清除选中状态
-                self._highlight_mod_id = None
-            else:
-                is_selected_in_enabled = False
-                if self._selected_mod_id and self._list_widget:
-                    for i in range(self._list_widget.count()):
-                        item = self._list_widget.item(i)
-                        if item and item.mod.id == self._selected_mod_id:
-                            is_selected_in_enabled = True
-                            break
-                if not self._selected_mod_id or not is_selected_in_enabled:
-                    self._highlight_mod_id = mod_id
-        self.update()
-
-    def clear_selected_mod(self):
-        self._selected_mod_id = None
-        self._highlight_mod_id = None
-        self.update()
+        if is_selected or mod_id is None or not self._has_selected_row():
+            if is_selected or mod_id != self._highlight_mod_id:
+                self._highlight_mod_id = mod_id
+                self.update()
 
 
 class DependencyLegendWidget(QWidget, ModHighlightMixin):
@@ -147,14 +94,12 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         self._scrollbar_width = lines_config['scrollbar_width']
         self._scrollbar_margin = lines_config['scrollbar_margin']
 
-        self._color_manager: Optional[DependencyColorManager] = None
-        self._hover_mod_id: Optional[str] = None
+        self._colors: tuple[tuple[str, QColor], ...] = ()
         self._collapsed = False
         self._mod_names: Dict[str, str] = {}
         self._show_lines = True
         self._toggle_btn_rect: Optional[QRect] = None
         self._scroll_offset = 0
-        self._content_height = 0
         self._header_height = 40
         self._dragging_scrollbar = False
         self._scrollbar_drag_start_y = 0
@@ -164,7 +109,7 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         self._scrollbar_track_rect: Optional[QRect] = None
 
         self.setMinimumWidth(self._min_width)
-        self.setMinimumHeight(100)
+        self.setMinimumHeight(get_ui_constant('legend_widget', 'min_height', 100))
         self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
 
         self.setMouseTracking(True)
@@ -175,9 +120,12 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         self._show_lines = show
         self.update()
 
-    def set_color_manager(self, manager: DependencyColorManager):
-        self._color_manager = manager
+    def set_colors(self, colors: tuple[tuple[str, QColor], ...]):
+        self._colors = colors
         self._scroll_offset = 0
+        self._dragging_scrollbar = False
+        self._scrollbar_rect = None
+        self._scrollbar_track_rect = None
         self.update()
 
     def set_mod_names(self, names: Dict[str, str]):
@@ -237,18 +185,13 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         painter.setFont(font)
         painter.drawText(btn_rect, Qt.AlignmentFlag.AlignCenter, btn_text)
 
-        if not self._color_manager:
+        if not self._colors:
             painter.end()
             return
 
-        colors = self._color_manager.get_all_colors()
-        if not colors:
-            painter.end()
-            return
-
-        num_items = len(colors)
-        self._content_height = num_items * self._item_height
-
+        content_height = len(self._colors) * self._item_height
+        max_scroll = self._get_max_scroll_offset()
+        self._scroll_offset = min(self._scroll_offset, max_scroll)
         list_area_top = self._header_height
         list_area_height = self.height() - self._header_height - 8
         list_area_rect = QRect(4, list_area_top, self.width() - 8, list_area_height)
@@ -259,13 +202,11 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         font.setPointSize(get_calculated_font_size(self._base_font_size, FontSize.TINY))
         painter.setFont(font)
 
-        y_offset = self._header_height + 12 - self._scroll_offset
-        for mod_id, color in colors.items():
-            if y_offset + self._item_height < list_area_top:
-                y_offset += self._item_height
-                continue
-            if y_offset > self.height() - 8:
-                break
+        start_row = self._scroll_offset // self._item_height
+        end_row = (self._scroll_offset + list_area_height + self._item_height - 1) // self._item_height
+        for row in range(start_row, min(len(self._colors), end_row)):
+            mod_id, color = self._colors[row]
+            y_offset = self._header_height + 12 + row * self._item_height - self._scroll_offset
 
             is_highlighted = self._highlight_mod_id == mod_id
 
@@ -298,15 +239,12 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
             painter.setPen(text_color)
             painter.drawText(33, y_offset + 3, display_name)
 
-            y_offset += self._item_height
-
         painter.setClipping(False)
 
-        max_scroll = self._get_max_scroll_offset()
         if max_scroll > 0:
             scrollbar_track_width = self._scrollbar_width + 4
             scrollbar_area_height = list_area_height - 8
-            scrollbar_height = max(30, int(scrollbar_area_height * list_area_height / self._content_height))
+            scrollbar_height = max(30, int(scrollbar_area_height * list_area_height / content_height))
             scrollbar_y = list_area_top + 4 + int(
                 (scrollbar_area_height - scrollbar_height) * self._scroll_offset / max_scroll)
 
@@ -349,14 +287,15 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         painter.end()
 
     def _get_max_scroll_offset(self) -> int:
-        if not self._color_manager:
-            return 0
-        colors = self._color_manager.get_all_colors()
-        num_items = len(colors)
-        content_height = num_items * self._item_height
-        visible_height = self.height() - self._header_height - 8
-        max_scroll = content_height - visible_height
-        return max(0, max_scroll)
+        content_height = len(self._colors) * self._item_height
+        return max(0, content_height - (self.height() - self._header_height - 8))
+
+    def _entry_at(self, y: float) -> str | None:
+        if self._header_height <= y < self.height() - 8:
+            row = int(y - self._header_height + self._scroll_offset) // self._item_height
+            if row < len(self._colors):
+                return self._colors[row][0]
+        return None
 
     def wheelEvent(self, event):
         if self._collapsed:
@@ -401,18 +340,9 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
                 self.update()
             return
 
-        if not self._color_manager:
-            return
-
-        colors = self._color_manager.get_all_colors()
-        y_offset = self._header_height + 12 - self._scroll_offset
-
-        for mod_id in colors.keys():
-            if y_offset - 12 <= event.position().y() <= y_offset + self._item_height - 12:
-                if event.position().y() >= self._header_height:
-                    self.legend_clicked.emit(mod_id)
-                return
-            y_offset += self._item_height
+        mod_id = self._entry_at(event.position().y())
+        if mod_id is not None:
+            self.legend_clicked.emit(mod_id)
 
     def mouseReleaseEvent(self, event):
         if self._dragging_scrollbar:
@@ -427,98 +357,91 @@ class DependencyLegendWidget(QWidget, ModHighlightMixin):
         if self._dragging_scrollbar:
             max_scroll = self._get_max_scroll_offset()
             if max_scroll > 0:
-                list_area_height = self.height() - self._header_height - 8
-                scrollbar_area_height = list_area_height - 8
-                scrollbar_height = max(30, int(scrollbar_area_height * list_area_height / self._content_height))
-
                 delta_y = event.position().y() - self._scrollbar_drag_start_y
-                scroll_ratio = delta_y / (
-                        scrollbar_area_height - scrollbar_height) if scrollbar_area_height > scrollbar_height else 0
+                travel = self._scrollbar_track_rect.height() - self._scrollbar_rect.height()
+                scroll_ratio = delta_y / travel if travel > 0 else 0
                 new_offset = self._scrollbar_drag_start_offset + int(scroll_ratio * max_scroll)
                 self._scroll_offset = max(0, min(max_scroll, new_offset))
             self.update()
             return
 
-        was_hovered = self._scrollbar_hovered
-        self._scrollbar_hovered = self._scrollbar_rect and self._scrollbar_rect.contains(event.position().toPoint())
-
-        if self._selected_mod_id:
-            if was_hovered != self._scrollbar_hovered:
-                self.update()
-            return
-
-        if not self._color_manager:
-            if was_hovered != self._scrollbar_hovered:
-                self.update()
-            return
-
-        colors = self._color_manager.get_all_colors()
-        y_offset = self._header_height + 12 - self._scroll_offset
-        found = False
-
-        for mod_id in colors.keys():
-            if y_offset - 12 <= event.position().y() <= y_offset + self._item_height - 12:
-                if event.position().y() >= self._header_height:
-                    self._highlight_mod_id = mod_id
-                    self._hover_mod_id = mod_id
-                    found = True
-                break
-            y_offset += self._item_height
-
-        if not found:
-            self._highlight_mod_id = None
-            self._hover_mod_id = None
-
-        self.update()
+        hovered = bool(self._scrollbar_rect and self._scrollbar_rect.contains(event.position().toPoint()))
+        mod_id = self._highlight_mod_id if self._selected_mod_id else self._entry_at(event.position().y())
+        if hovered != self._scrollbar_hovered or mod_id != self._highlight_mod_id:
+            self._scrollbar_hovered = hovered
+            self._highlight_mod_id = mod_id
+            self.update()
 
     def leaveEvent(self, event):
         self._scrollbar_hovered = False
-        self._hover_mod_id = None
         self.update()
 
 
 class DependencyLinesWidget(QWidget, ModHighlightMixin):
-    colors_updated = pyqtSignal()
+    colors_updated = pyqtSignal(tuple)
 
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
         ModHighlightMixin.__init__(self)
-        self._lines: List[DependencyLine] = []
-        self._color_manager = DependencyColorManager()
+        self._list_widget: Optional[DraggableListWidget] = None
+        self._line_groups: dict[tuple[str, bool], DependencyLineGroup] = {}
+        self._groups_by_mod: dict[str, list[tuple[str, bool]]] = {}
+        self._source_line_counts: Counter[str] = Counter()
+        self._visible_layout: tuple[list[str], dict[tuple[str, bool], list[str]]] | None = None
 
         config = _get_dependency_lines_config()
-        self._item_height = config['item_height']
         self._line_width = config['line_width']
         self._highlight_line_width = config['highlight_line_width']
-        self._default_alpha = config['default_alpha']
         self._highlight_alpha = config['highlight_alpha']
-        self._line_offset_step = config['line_offset_step']
-        self._info_box_margin = config['info_box_margin']
         self._max_line_area_width = config['max_line_area_width']
         self._max_lines_in_area = config['max_lines_in_area']
         self._step_x = config['step_x']
         self._show_lines = True
 
-        self._dependency_map: Dict[str, List[str]] = {}
-        self._update_pending = False
-        self._debouncer = Debouncer(
-            self._do_update_dependencies,
-            config_key="dependency_lines_delay"
-        )
-
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
-    def set_list_widget(self, list_widget: QListWidget):
+    def set_list_widget(self, list_widget: "DraggableListWidget"):
         self._list_widget = list_widget
+        model = list_widget.model()
+        model.rowsInserted.connect(self.invalidate_visibility)
+        model.rowsRemoved.connect(self.invalidate_visibility)
+        model.rowsMoved.connect(self.invalidate_visibility)
+        model.modelReset.connect(self.invalidate_visibility)
+        model.dataChanged.connect(self.invalidate_visibility)
 
-    def set_item_height(self, height: int):
-        self._item_height = height
+    def _has_selected_row(self) -> bool:
+        widget = self._list_widget
+        return self._selected_mod_id is not None and widget is not None and self._selected_mod_id in widget.mod_rows()
 
-    def set_show_lines(self, show: bool):
-        self._show_lines = show
-        self.update()
+    def invalidate_visibility(self):
+        if self._visible_layout is not None:
+            self._visible_layout = None
+            self.update()
+
+    def _get_visible_layout(self, rows: dict[str, tuple[int, QListWidgetItem]]):
+        if self._visible_layout is None:
+            visible_rows = {mod_id: row for mod_id, (row, item) in rows.items() if not item.isHidden()}
+            visible_branches = {}
+            for key, group in self._line_groups.items():
+                if key[0] not in visible_rows:
+                    continue
+                sources = [mod_id for mod_id in group.branches if mod_id in visible_rows]
+                if sources:
+                    sources.sort(key=visible_rows.__getitem__)
+                    visible_branches[key] = sources
+            self._visible_layout = list(visible_rows), visible_branches
+        return self._visible_layout
+
+    def _branch_y(self, rect: QRect, source_id: str, group: DependencyLineGroup) -> int:
+        count = self._source_line_counts[source_id]
+        height = rect.height()
+        if count == 1:
+            return rect.top() + height // 2
+        margin = max(6, height * 0.25)
+        step = (height - 2 * margin) / (count - 1)
+        return int(rect.top() + margin + group.branches[source_id] * step)
 
     def toggle_lines(self):
         self._show_lines = not self._show_lines
@@ -527,285 +450,183 @@ class DependencyLinesWidget(QWidget, ModHighlightMixin):
     def is_showing_lines(self) -> bool:
         return self._show_lines
 
-    def get_color_manager(self) -> DependencyColorManager:
-        return self._color_manager
-
-    def update_dependencies(
-            self,
-            dependency_map: Dict[str, List[str]]
-    ):
-        self._dependency_map = dependency_map or {}
-        self._debouncer.trigger()
-
-    def _do_update_dependencies(self):
-        self._lines.clear()
-
-        if not self._list_widget or not self._dependency_map:
-            self._color_manager.clear()
-            self.update()
-            self.colors_updated.emit()
-            return
-
-        mod_list = []
-        for i in range(self._list_widget.count()):
-            item = self._list_widget.item(i)
-            if item and item.mod:
-                mod_list.append(item.mod.id)
-
-        if not mod_list:
-            self._color_manager.clear()
-            self.update()
-            self.colors_updated.emit()
-            return
-
-        mod_row_map = {mod_id: row for row, mod_id in enumerate(mod_list)}
-
-        target_mod_ids = []
-        wrong_order_pairs = []
-
-        for source_id in self._dependency_map.keys():
-            if source_id not in mod_row_map:
+    def update_dependencies(self, dependency_map: dict[str, list[str]]):
+        rows = self._list_widget.mod_rows() if self._list_widget is not None and dependency_map else {}
+        normal_edges = []
+        wrong_edges = []
+        targets = {}
+        for source_id, target_ids in dependency_map.items():
+            if source_id not in rows:
                 continue
-            source_row = mod_row_map[source_id]
-            for target_id in self._dependency_map[source_id]:
-                if target_id not in mod_row_map:
+            for target_id in target_ids:
+                if target_id not in rows:
                     continue
-                target_row = mod_row_map[target_id]
-                if target_row < source_row:
-                    if target_id not in target_mod_ids:
-                        target_mod_ids.append(target_id)
-                else:
-                    wrong_order_pairs.append((source_id, target_id))
-                    if target_id not in target_mod_ids:
-                        target_mod_ids.append(target_id)
+                targets[target_id] = None
+                edges = normal_edges if rows[target_id][0] < rows[source_id][0] else wrong_edges
+                edges.append((source_id, target_id))
 
-        self._color_manager.rebuild(target_mod_ids)
+        palette = get_dependency_colors() or [get_color('text')]
+        colors = {mod_id: QColor(palette[index % len(palette)]) for index, mod_id in enumerate(targets)}
+        # Keep the first color's slots free when laying out dependency lines.
+        slots = [index for index, color in enumerate(palette) if color != palette[0]] or [0]
+        target_offsets = {}
+        for index, target_id in enumerate(targets):
+            cycle, slot = divmod(index, len(slots))
+            target_offsets[target_id] = cycle * len(palette) + slots[slot]
 
-        dependency_colors = self._color_manager.get_dependency_colors()
-        target_index_map = {}
-        color_index = 0
-        for target_id in target_mod_ids:
-            while dependency_colors[color_index % len(dependency_colors)] == dependency_colors[0]:
-                color_index += 1
-            target_index_map[target_id] = color_index
-            color_index += 1
-
-        for source_id in self._dependency_map.keys():
-            if source_id not in mod_row_map:
-                continue
-            source_row = mod_row_map[source_id]
-            target_mods = self._dependency_map[source_id]
-
-            valid_targets = []
-            for target_id in target_mods:
-                if target_id in mod_row_map:
-                    target_row = mod_row_map[target_id]
-                    if target_row < source_row:
-                        valid_targets.append((target_id, target_row))
-
-            for target_id, target_row in valid_targets:
-                color = self._color_manager.get_color_for_mod(target_id)
-                target_offset_index = target_index_map.get(target_id, 0)
-
-                line = DependencyLine(
-                    source_id=source_id,
-                    target_id=target_id,
-                    source_row=source_row,
-                    target_row=target_row,
-                    color=color,
-                    offset_index=target_offset_index,
-                    source_offset=0,
-                    target_offset=0,
-                    is_wrong_order=False
-                )
-                self._lines.append(line)
-
-        wrong_order_color = QColor(get_color('wrong_order'))
-        for i, (source_id, target_id) in enumerate(wrong_order_pairs):
-            source_row = mod_row_map[source_id]
-            target_row = mod_row_map[target_id]
-            line = DependencyLine(
-                source_id=source_id,
-                target_id=target_id,
-                source_row=source_row,
-                target_row=target_row,
-                color=wrong_order_color,
-                offset_index=i % 5,
-                source_offset=0,
-                target_offset=0,
-                is_wrong_order=True
-            )
-            self._lines.append(line)
+        groups: dict[tuple[str, bool], DependencyLineGroup] = {}
+        self._source_line_counts.clear()
+        wrong_color = QColor(get_color('wrong_order'))
+        for is_wrong, edges in ((False, normal_edges), (True, wrong_edges)):
+            for index, (source_id, target_id) in enumerate(edges):
+                key = (target_id, is_wrong)
+                if key not in groups:
+                    offset = index % 5 if is_wrong else target_offsets[target_id]
+                    color = wrong_color if is_wrong else colors[target_id]
+                    groups[key] = DependencyLineGroup(color, offset, {})
+                groups[key].branches[source_id] = self._source_line_counts[source_id]
+                self._source_line_counts[source_id] += 1
+        self._line_groups = groups
+        groups_by_mod = defaultdict(list)
+        for key, group in groups.items():
+            target_id, _ = key
+            groups_by_mod[target_id].append(key)
+            for source_id in group.branches:
+                if source_id != target_id:
+                    groups_by_mod[source_id].append(key)
+        self._groups_by_mod = groups_by_mod
+        self._visible_layout = None
 
         self.update()
-        self.colors_updated.emit()
-
-    def clear_lines(self):
-        self._lines.clear()
-        self._color_manager.clear()
-        self._dependency_map = {}
-        self._debouncer.cancel()
-        self.update()
-
-    def update_scroll_positions(self):
-        self.update()
-
-    def _get_mod_rect(self, mod_id: str) -> Optional[QRect]:
-        if not self._list_widget:
-            return None
-        for i in range(self._list_widget.count()):
-            item = self._list_widget.item(i)
-            if item and item.mod and item.mod.id == mod_id:
-                return self._list_widget.visualItemRect(item)
-        return None
+        self.colors_updated.emit(tuple(colors.items()))
 
     def paintEvent(self, event):
-        if not self._show_lines or not self._lines:
+        widget = self._list_widget
+        if not self._show_lines or not self._line_groups or widget is None:
             return
 
-        if not self._list_widget:
+        rows = widget.mod_rows()
+        selected = self._selected_mod_id if self._selected_mod_id in rows else None
+        selected_keys = self._groups_by_mod.get(selected, ()) if selected is not None else ()
+        if selected is not None and not selected_keys:
             return
+        visible_ids, visible_branches = self._get_visible_layout(rows)
+        if not visible_branches:
+            return
+        rects: dict[str, QRect] = {}
+
+        def item_rect(mod_id: str) -> QRect:
+            if mod_id not in rects:
+                rects[mod_id] = widget.visualItemRect(rows[mod_id][1])
+            return rects[mod_id]
+
+        # This list uses one column, so visible item geometry follows row order.
+        height = self.height()
+        first = bisect_left(visible_ids, -8, key=lambda mod_id: item_rect(mod_id).bottom())
+        end = bisect_right(visible_ids, height + 8, key=lambda mod_id: item_rect(mod_id).top())
+        if first >= end:
+            return
+        first_row = rows[visible_ids[first]][0]
+        last_row = rows[visible_ids[end - 1]][0]
+
+        selected_visible = selected is not None and not rows[selected][1].isHidden()
+        highlight_mod_id = selected if selected is not None else self._highlight_mod_id
+        pass_through = {}
+        overlapping_branches = {}
+        detailed = []
+        groups = (
+            ((key, visible_branches.get(key)) for key in selected_keys)
+            if selected is not None else visible_branches.items()
+        )
+        for key, branches in groups:
+            target_id, wrong_order = key
+            if not branches:
+                continue
+            group = self._line_groups[key]
+            highlighted = highlight_mod_id == target_id or highlight_mod_id in group.branches
+            if selected is not None and selected != target_id:
+                if not selected_visible:
+                    continue
+                branches = [selected]
+
+            target_row = rows[target_id][0]
+            if (max(target_row, rows[branches[-1]][0]) < first_row
+                    or min(target_row, rows[branches[0]][0]) > last_row):
+                continue
+
+            first_visible = bisect_left(branches, first_row, key=lambda mod_id: rows[mod_id][0])
+            visible_branch = first_visible < len(branches) and rows[branches[first_visible]][0] <= last_row
+            visible_target = first_row <= target_row <= last_row
+            line_x = self._max_line_area_width - 6 - (group.offset_index % self._max_lines_in_area) * self._step_x
+            draw = (target_id, group, branches, first_visible, line_x, highlighted)
+            if not (highlighted or visible_branch or visible_target):
+                # Off-screen endpoints leave identical vertical strokes in the viewport.
+                pass_through[line_x, wrong_order] = group.color
+            elif not visible_target and visible_branch and len(branches) == 1:
+                source_id = branches[0]
+                y = self._branch_y(item_rect(source_id), source_id, group)
+                # Several off-screen targets can have the same stroke and arrow on one source row.
+                stroke = (source_id, y, line_x, target_row < first_row, wrong_order, highlighted)
+                overlapping_branches[stroke] = draw
+            else:
+                detailed.append(draw)
+        detailed.extend(overlapping_branches.values())
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        h_scroll_offset = self._get_horizontal_scroll_offset()
+        h_scroll_offset = widget.horizontalScrollBar().value()
         painter.translate(-h_scroll_offset, 0)
 
         clip_rect = self.rect().translated(h_scroll_offset, 0)
         painter.setClipRect(clip_rect)
 
-        lines_by_target: Dict[tuple[str, bool], List[DependencyLine]] = {}
-        for line in self._lines:
-            key = (line.target_id, line.is_wrong_order)
-            if key not in lines_by_target:
-                lines_by_target[key] = []
-            lines_by_target[key].append(line)
+        for (line_x, _), line_color in pass_through.items():
+            color = QColor(line_color)
+            color.setAlpha(60)
+            pen = QPen(color)
+            pen.setWidthF(self._line_width)
+            painter.setPen(pen)
+            painter.drawLine(line_x, 0, line_x, height)
 
-        source_line_index: Dict[str, int] = {}
-        for line in self._lines:
-            source_id = line.source_id
-            if source_id not in source_line_index:
-                source_line_index[source_id] = 0
-            line.source_offset = source_line_index[source_id]
-            source_line_index[source_id] += 1
-
-        source_line_count: Dict[str, int] = {}
-        for source_id, count in source_line_index.items():
-            source_line_count[source_id] = count
-        source_line_index.clear()
-
-        is_selected_enabled = False
-        if self._selected_mod_id and self._list_widget:
-            for i in range(self._list_widget.count()):
-                item = self._list_widget.item(i)
-                if item and item.mod.id == self._selected_mod_id:
-                    is_selected_enabled = True
-                    break
-
-        for (target_id, is_wrong_order_group), target_lines in lines_by_target.items():
-            if not target_lines:
+        for target_id, group, branches, first_visible, main_line_x, is_highlighted in detailed:
+            target_rect = item_rect(target_id)
+            first_rect = item_rect(branches[0])
+            last_rect = item_rect(branches[-1])
+            if not (target_rect.isValid() and first_rect.isValid() and last_rect.isValid()):
                 continue
-
-            color = QColor(target_lines[0].color)
-
-            if self._selected_mod_id and is_selected_enabled:
-                highlight_mod_id = self._selected_mod_id
-            else:
-                highlight_mod_id = self._highlight_mod_id
-
-            is_target_highlighted = highlight_mod_id == target_id
-            has_highlighted_source = any(
-                highlight_mod_id == line.source_id for line in target_lines
-            )
-            is_highlighted = is_target_highlighted or has_highlighted_source
-
-            if self._selected_mod_id and is_selected_enabled:
-                if is_highlighted:
-                    color.setAlpha(self._highlight_alpha)
-                else:
-                    continue
-            else:
-                if is_highlighted:
-                    color.setAlpha(self._highlight_alpha)
-                else:
-                    color.setAlpha(60)
-
-            line_width = self._highlight_line_width if is_highlighted else self._line_width
-
-            line_index = target_lines[0].offset_index % self._max_lines_in_area
-            base_x = self._max_line_area_width - 6
-            main_line_x = base_x - line_index * self._step_x
-
-            target_rect = self._get_mod_rect(target_id)
-            if not target_rect:
-                continue
-
-            valid_sources = []
-            for line in target_lines:
-                source_rect = self._get_mod_rect(line.source_id)
-                if source_rect:
-                    valid_sources.append((line, source_rect))
-
-            if not valid_sources:
-                continue
-
-            valid_sources.sort(key=lambda x: x[0].source_row)
 
             target_y = target_rect.top() + target_rect.height() // 2
-
-            source_ys = [source_rect.top() + source_rect.height() // 2 for _, source_rect in valid_sources]
-            min_source_y = min(source_ys)
-            max_source_y = max(source_ys)
-
-            main_start_y = target_y
-            if target_y <= min_source_y:
-                main_end_y = max_source_y
-            elif target_y >= max_source_y:
-                main_end_y = min_source_y
-            else:
-                main_start_y = min(target_y, min_source_y)
-                main_end_y = max(target_y, max_source_y)
-
-            line_top = min(main_start_y, main_end_y)
-            line_bottom = max(main_start_y, main_end_y)
-            if line_bottom < 0 or line_top > self.height():
+            line_top = min(target_y, first_rect.top() + first_rect.height() // 2)
+            line_bottom = max(target_y, last_rect.top() + last_rect.height() // 2)
+            if line_bottom < 0 or line_top > height:
                 continue
 
+            color = QColor(group.color)
+            color.setAlpha(self._highlight_alpha if is_highlighted else 60)
             pen = QPen(color)
-            pen.setWidthF(line_width)
+            pen.setWidthF(self._highlight_line_width if is_highlighted else self._line_width)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
 
-            painter.drawLine(main_line_x, main_start_y, main_line_x, main_end_y)
+            painter.drawLine(main_line_x, max(-8, line_top), main_line_x, min(height + 8, line_bottom))
 
             branch_end_x = self._max_line_area_width - 2
-            painter.setPen(pen)
-            painter.drawLine(main_line_x, target_y, branch_end_x, target_y)
+            if -8 <= target_y <= height + 8:
+                painter.drawLine(main_line_x, target_y, branch_end_x, target_y)
+                dot_radius = 4 if is_highlighted else 3
+                painter.setBrush(QBrush(color))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPoint(branch_end_x, target_y), dot_radius, dot_radius)
 
-            dot_radius = 4 if is_highlighted else 3
-            painter.setBrush(QBrush(color))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPoint(branch_end_x, target_y), dot_radius, dot_radius)
-
-            for i, (line, source_rect) in enumerate(valid_sources):
-                source_id = line.source_id
-                total_for_source = source_line_count.get(source_id, 1)
-                position_in_source = line.source_offset
-
-                item_height = source_rect.height()
-                margin = max(6, item_height * 0.25)
-                usable_height = item_height - 2 * margin
-
-                if total_for_source == 1:
-                    source_y = source_rect.top() + item_height // 2
-                else:
-                    step = usable_height / (total_for_source - 1)
-                    source_y = int(source_rect.top() + margin + position_in_source * step)
-
-                branch_end_x = self._max_line_area_width - 2
-                center_y = source_rect.top() + item_height // 2
+            for index in range(first_visible, len(branches)):
+                source_id = branches[index]
+                if rows[source_id][0] > last_row:
+                    break
+                source_rect = item_rect(source_id)
+                source_y = self._branch_y(source_rect, source_id, group)
+                center_y = source_rect.top() + source_rect.height() // 2
 
                 painter.setPen(pen)
                 if source_y == center_y:
@@ -832,71 +653,3 @@ class DependencyLinesWidget(QWidget, ModHighlightMixin):
                 painter.drawPolygon(QPolygon(arrow_points))
 
         painter.end()
-
-    def _get_scroll_offset(self) -> int:
-        if self._list_widget:
-            return self._list_widget.verticalScrollBar().value()
-        return 0
-
-    def _get_horizontal_scroll_offset(self) -> int:
-        if self._list_widget:
-            return self._list_widget.horizontalScrollBar().value()
-        return 0
-
-
-class DependencyListWidget(QListWidget):
-    def __init__(self, list_type: ListType = ListType.ENABLED, parent=None):
-        super().__init__(parent)
-        self.list_type = list_type
-        self._dependency_widget: Optional[DependencyLinesWidget] = None
-        self._mod_dependencies: Dict[str, List[str]] = {}
-        self._show_dependency_lines = True
-
-    def set_dependency_widget(self, widget: DependencyLinesWidget):
-        self._dependency_widget = widget
-
-    def set_mod_dependencies(self, dependencies: Dict[str, List[str]]):
-        self._mod_dependencies = dependencies
-        self._update_dependency_lines()
-
-    def set_show_dependency_lines(self, show: bool):
-        self._show_dependency_lines = show
-        if self._dependency_widget:
-            self._dependency_widget.set_show_lines(show)
-
-    def toggle_dependency_lines(self):
-        self._show_dependency_lines = not self._show_dependency_lines
-        if self._dependency_widget:
-            if self._show_dependency_lines:
-                self._dependency_widget.set_show_lines(True)
-                QTimer.singleShot(0, self._update_dependency_lines)
-            else:
-                self._dependency_widget.set_show_lines(False)
-
-    def update_dependency_lines(self):
-        self._update_dependency_lines()
-
-    def _update_dependency_lines(self):
-        if not self._dependency_widget or not self._show_dependency_lines:
-            return
-
-        self._dependency_widget.set_item_height(self.sizeHintForRow(0) or 25)
-        self._dependency_widget.update_dependencies(self._mod_dependencies)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self._dependency_widget:
-            self._dependency_widget.setGeometry(self.rect())
-
-    def scrollContentsBy(self, dx, dy):
-        super().scrollContentsBy(dx, dy)
-        if self._dependency_widget:
-            self._dependency_widget.update()
-
-    def rowsInserted(self, parent, start, end):
-        super().rowsInserted(parent, start, end)
-        QTimer.singleShot(0, self._update_dependency_lines)
-
-    def rowsAboutToBeRemoved(self, parent, start, end):
-        super().rowsAboutToBeRemoved(parent, start, end)
-        QTimer.singleShot(0, self._update_dependency_lines)

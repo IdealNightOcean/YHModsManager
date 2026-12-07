@@ -5,15 +5,15 @@ Steam创意工坊服务模块
 
 import json
 import logging
+import math
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
-
-from PyQt6.QtCore import QThread, pyqtSignal
+from typing import Callable, Dict, List, Optional
 
 from core.json_serializer import get_json_manager
 
@@ -22,10 +22,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class SteamModInfo:
-    """Steam创意工坊Mod信息
-    
-    序列化逻辑由 core.serializers.SteamModInfoSerializer 处理
-    """
+    """Steam 创意工坊 Mod 信息。"""
     workshop_id: str
     title: str = ""
     update_time: Optional[datetime] = None
@@ -34,6 +31,31 @@ class SteamModInfo:
     favorited: int = 0
     creator: str = ""
     tags: List[str] = field(default_factory=list)
+
+
+def _encode_cache_entry(info: SteamModInfo) -> dict:
+    data = asdict(info)
+    data["update_time"] = info.update_time.isoformat() if info.update_time else None
+    return data
+
+
+def _decode_cache_entry(workshop_id: str, data: dict) -> SteamModInfo:
+    update_time = None
+    if data.get("update_time"):
+        try:
+            update_time = datetime.fromisoformat(data["update_time"])
+        except (ValueError, TypeError) as error:
+            logger.warning("Failed to read Steam update time for %s: %s", workshop_id, error)
+    return SteamModInfo(
+        workshop_id=data.get("workshop_id", workshop_id),
+        title=data.get("title", ""),
+        update_time=update_time,
+        file_size=data.get("file_size", 0),
+        subscriptions=data.get("subscriptions", 0),
+        favorited=data.get("favorited", 0),
+        creator=data.get("creator", ""),
+        tags=data.get("tags", []),
+    )
 
 
 class SteamAPIService:
@@ -45,15 +67,18 @@ class SteamAPIService:
 
     API_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
     BATCH_SIZE = 100
-    TIMEOUT = 30
+    TIMEOUT = 10
+    MAX_CONSECUTIVE_FAILURES = 2
+    CACHE_TTL_SECONDS = 24 * 60 * 60  # 24小时
 
     def __init__(self, cache_dir: str = None):
         self._cache: Dict[str, SteamModInfo] = {}
+        self._cache_timestamps: Dict[str, float] = {}
         self._cache_file = None
         self._json_manager = None
 
         if cache_dir:
-            self._json_manager = get_json_manager(cache_dir)
+            self._json_manager = get_json_manager()
             self._cache_file = os.path.join(cache_dir, "steam_cache.json")
             self._load_cache()
 
@@ -61,79 +86,110 @@ class SteamAPIService:
         if not self._cache_file or not os.path.exists(self._cache_file):
             return
 
-        try:
-            from core.serializers import SteamModInfoSerializer
-            serializer = SteamModInfoSerializer()
-            data = self._json_manager.load_from_file(self._cache_file)
-            if data:
-                for workshop_id, info_dict in data.items():
-                    self._cache[workshop_id] = serializer.deserialize(info_dict)
-        except Exception as e:
-            logger.error(f"Failed to load cache: {e}")
+        data = self._json_manager.load_from_file(self._cache_file)
+        if not isinstance(data, dict):
+            return
+        entries = data.get("entries")
+        timestamps = data.get("timestamps")
+        if not isinstance(entries, dict) or not isinstance(timestamps, dict):
+            return
+        cutoff = time.time() - self.CACHE_TTL_SECONDS
+        for workshop_id, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                timestamp = float(timestamps[workshop_id])
+            except (KeyError, ValueError, TypeError, OverflowError):
+                continue
+            if math.isfinite(timestamp) and timestamp >= cutoff:
+                self._cache[workshop_id] = _decode_cache_entry(workshop_id, entry)
+                self._cache_timestamps[workshop_id] = timestamp
 
     def _save_cache(self):
         if not self._cache_file or not self._json_manager:
             return
 
         try:
-            from core.serializers import SteamModInfoSerializer
-            serializer = SteamModInfoSerializer()
             cache_data = {
-                wid: serializer.serialize(info)
-                for wid, info in self._cache.items()
+                "entries": {
+                    wid: _encode_cache_entry(info)
+                    for wid, info in self._cache.items()
+                },
+                "timestamps": {
+                    wid: ts for wid, ts in self._cache_timestamps.items()
+                },
             }
             self._json_manager.save_to_file(cache_data, self._cache_file)
         except Exception as e:
             logger.error(f"Failed to save cache: {e}")
 
-    def get_cached_info(self, workshop_id: str) -> Optional[SteamModInfo]:
-        return self._cache.get(workshop_id)
+    def _evict_expired(self):
+        cutoff = time.time() - self.CACHE_TTL_SECONDS
+        expired = [wid for wid in self._cache if self._cache_timestamps.get(wid, 0) < cutoff]
+        for wid in expired:
+            del self._cache[wid]
+            self._cache_timestamps.pop(wid, None)
+        if expired:
+            logger.debug(f"Evicted {len(expired)} expired cache entries")
 
-    def get_all_cached_info(self) -> Dict[str, SteamModInfo]:
-        return self._cache.copy()
-
-    def fetch_mod_info(self, workshop_ids: List[str]) -> Dict[str, SteamModInfo]:
+    def fetch_mod_info(
+        self, workshop_ids: List[str], *, force: bool = False, cancelled: Callable[[], bool] | None = None,
+    ) -> Dict[str, SteamModInfo]:
         """获取创意工坊Mod信息
-        
+
         Args:
             workshop_ids: 创意工坊ID列表
-            
+            force: 请求最新数据，获取失败时保留仍有效的缓存
+
         Returns:
             workshop_id -> SteamModInfo 的映射
         """
         if not workshop_ids:
             return {}
 
+        self._evict_expired()
         results = {}
-        uncached_ids = []
+        request_ids = []
 
-        for wid in workshop_ids:
+        for wid in dict.fromkeys(workshop_ids):
             if wid in self._cache:
                 results[wid] = self._cache[wid]
-            else:
-                uncached_ids.append(wid)
+            if force or wid not in self._cache:
+                request_ids.append(wid)
 
-        if uncached_ids:
-            fetched = self._fetch_from_api(uncached_ids)
+        fetched = self._fetch_from_api(request_ids, cancelled=cancelled) if request_ids else {}
+        if fetched:
             results.update(fetched)
             self._cache.update(fetched)
+            self._cache_timestamps.update(dict.fromkeys(fetched, time.time()))
             self._save_cache()
 
         return results
 
-    def _fetch_from_api(self, workshop_ids: List[str]) -> Dict[str, SteamModInfo]:
+    def _fetch_from_api(
+        self, workshop_ids: List[str], cancelled: Callable[[], bool] | None = None,
+    ) -> Dict[str, SteamModInfo]:
         """从Steam API获取Mod信息"""
         results = {}
+        failures = 0
 
         for i in range(0, len(workshop_ids), self.BATCH_SIZE):
+            if cancelled is not None and cancelled():
+                break
             batch = workshop_ids[i:i + self.BATCH_SIZE]
             batch_results = self._fetch_batch(batch)
-            results.update(batch_results)
+            if batch_results is None:
+                failures += 1
+                if failures >= self.MAX_CONSECUTIVE_FAILURES:
+                    break
+            else:
+                failures = 0
+                results.update(batch_results)
 
         return results
 
-    def _fetch_batch(self, workshop_ids: List[str]) -> Dict[str, SteamModInfo]:
-        """批量获取Mod信息（最多100个）"""
+    def _fetch_batch(self, workshop_ids: List[str]) -> Dict[str, SteamModInfo] | None:
+        """Return None on a transport failure, or a result that may legitimately be empty."""
         if not workshop_ids:
             return {}
 
@@ -156,10 +212,10 @@ class SteamAPIService:
                 return self._parse_response(response_data)
         except urllib.error.HTTPError as e:
             logger.error(f"HTTP error: {e.code} {e.reason}")
-            return {}
-        except urllib.error.URLError as e:
+            return None if e.code in (408, 429) or e.code >= 500 else {}
+        except OSError as e:
             logger.error(f"Network error: {e}")
-            return {}
+            return None
         except json.JSONDecodeError as e:
             logger.error(f"JSON decode error: {e}")
             return {}
@@ -172,12 +228,16 @@ class SteamAPIService:
         """解析Steam API响应"""
         results = {}
 
-        response = response_data.get("response", {})
-        published_file_details = response.get("publishedfiledetails", [])
+        response = response_data.get("response") if isinstance(response_data, dict) else None
+        published_file_details = response.get("publishedfiledetails") if isinstance(response, dict) else None
+        if not isinstance(published_file_details, list):
+            return results
 
         for item in published_file_details:
+            if not isinstance(item, dict):
+                continue
             workshop_id = item.get("publishedfileid", "")
-            if not workshop_id:
+            if not isinstance(workshop_id, str) or not workshop_id:
                 continue
 
             result = item.get("result", 0)
@@ -185,13 +245,16 @@ class SteamAPIService:
                 continue
 
             update_timestamp = item.get("time_updated", 0)
-            update_time = datetime.fromtimestamp(update_timestamp) if update_timestamp else None
+            try:
+                update_time = datetime.fromtimestamp(update_timestamp) if update_timestamp else None
+            except (OverflowError, ValueError, OSError, TypeError):
+                update_time = None
 
             tags = []
-            for tag in item.get("tags", []):
-                tag_name = tag.get("tag", "")
-                if tag_name:
-                    tags.append(tag_name)
+            raw_tags = item.get("tags")
+            if isinstance(raw_tags, list):
+                tags = [tag["tag"] for tag in raw_tags if isinstance(tag, dict)
+                        and isinstance(tag.get("tag"), str) and tag["tag"]]
 
             info = SteamModInfo(
                 workshop_id=workshop_id,
@@ -206,42 +269,6 @@ class SteamAPIService:
             results[workshop_id] = info
 
         return results
-
-    def clear_cache(self):
-        self._cache.clear()
-        if self._cache_file and os.path.exists(self._cache_file):
-            try:
-                os.remove(self._cache_file)
-            except Exception as e:
-                logger.warning(f"Failed to remove cache file {self._cache_file}: {e}")
-
-
-class SteamFetchWorker(QThread):
-    """Steam数据获取工作线程"""
-
-    progress = pyqtSignal(str)
-    finished = pyqtSignal(dict)
-    error = pyqtSignal(str)
-
-    def __init__(self, steam_service: SteamAPIService, workshop_ids: List[str]):
-        super().__init__()
-        self._steam_service = steam_service
-        self._workshop_ids = workshop_ids
-
-    def run(self):
-        if not self._workshop_ids:
-            self.finished.emit({})
-            return
-
-        self.progress.emit(f"Fetching {len(self._workshop_ids)} workshop items...")
-
-        try:
-            results = self._steam_service.fetch_mod_info(self._workshop_ids)
-            self.finished.emit(results)
-        except Exception as e:
-            logger.error(f"Error fetching mod info: {e}", exc_info=True)
-            self.error.emit(str(e))
-
 
 def create_steam_service(cache_dir: str = None) -> SteamAPIService:
     """创建Steam API服务实例

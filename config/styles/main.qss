@@ -247,19 +247,6 @@ QComboBox QAbstractItemView {
     padding: 4px;
 }
 
-QComboBox[comboBoxType="tag"] {
-    background-color: ${colors.combo_background};
-    border: 1px solid ${colors.combo_border};
-    border-radius: ${border_radius.input}px;
-    padding: 6px 10px;
-    color: ${colors.combo_text};
-}
-
-QComboBox[comboBoxType="tag"]:hover {
-    background-color: ${colors.combo_hover};
-    border: 1px solid ${colors.border_focus};
-}
-
 QComboBox[comboBoxType="tag"]::drop-down {
     border: none;
     width: 20px;
@@ -274,17 +261,6 @@ QComboBox[comboBoxType="tag"]::down-arrow {
 QComboBox[comboBoxType="tag"]::drop-down:hover {
     background-color: ${colors.combo_hover};
     border-radius: ${border_radius.input}px;
-}
-
-QComboBox[comboBoxType="tag"] QAbstractItemView {
-    background-color: ${colors.combo_background};
-    border: 1px solid ${colors.combo_border};
-    border-radius: ${border_radius.menu}px;
-    selection-background-color: ${colors.combo_hover};
-    selection-color: ${colors.combo_text};
-    color: ${colors.combo_text};
-    outline: none;
-    padding: 4px;
 }
 
 QComboBox[comboBoxType="tag"] QAbstractItemView::item {
@@ -526,7 +502,8 @@ QScrollArea > QWidget > QWidget {
     background-color: transparent;
 }
 
-QScrollArea[scrollAreaType="validation"] {
+QScrollArea[scrollAreaType="validation"],
+QPlainTextEdit[scrollAreaType="validation"] {
     border: 1px solid ${colors.border};
     border-radius: ${border_radius.input}px;
     background-color: ${colors.surface};
@@ -703,14 +680,6 @@ QLabel[labelType="validation_info"] {
     color: ${colors.warning};
 }
 
-QLabel[labelType="validation_error"] {
-    color: ${colors.text};
-    padding: 6px 10px;
-    background-color: ${colors.surface_light};
-    border-radius: 4px;
-    border-left: 3px solid ${colors.warning};
-}
-
 QLabel[labelType="empty_message"] {
     color: ${colors.text_secondary};
     background-color: transparent;
@@ -842,7 +811,7 @@ QListWidget[listWidgetType="mod_list"] {
     border: none;
 }
 
-QTableWidget[tableType="mod_update"] {
+QTableView[tableType="mod_update"] {
     background-color: ${colors.surface};
     border: 1px solid ${colors.border};
     border-radius: ${border_radius.list_container}px;
@@ -851,28 +820,28 @@ QTableWidget[tableType="mod_update"] {
     font-size: ${font_size_large}px;
 }
 
-QTableWidget[tableType="mod_update"]::item {
+QTableView[tableType="mod_update"]::item {
     padding: 8px;
     border-bottom: 1px solid ${colors.border};
     outline: none;
 }
 
-QTableWidget[tableType="mod_update"]::item:hover {
+QTableView[tableType="mod_update"]::item:hover {
     background-color: ${colors.surface_hover};
 }
 
-QTableWidget[tableType="mod_update"]::item:selected {
+QTableView[tableType="mod_update"]::item:selected {
     background-color: ${colors.surface_selected};
     color: ${colors.text};
     outline: none;
 }
 
-QTableWidget[tableType="mod_update"]::item:focus {
+QTableView[tableType="mod_update"]::item:focus {
     outline: none;
     border: none;
 }
 
-QTableWidget[tableType="mod_update"] QHeaderView::section {
+QTableView[tableType="mod_update"] QHeaderView::section {
     background-color: ${colors.surface_light};
     border: none;
     border-bottom: 1px solid ${colors.border};
@@ -881,7 +850,7 @@ QTableWidget[tableType="mod_update"] QHeaderView::section {
     color: ${colors.text};
 }
 
-QTableWidget[tableType="mod_update"] QHeaderView::section:hover {
+QTableView[tableType="mod_update"] QHeaderView::section:hover {
     background-color: ${colors.surface_hover};
 }
 
@@ -895,38 +864,6 @@ QWidget[widgetType="list_panel"] {
     background-color: transparent;
 }
 
-QListWidget[listType="settings_nav"] {
-    background-color: ${colors.surface};
-    border: 1px solid ${colors.border};
-    border-radius: ${border_radius.list_container}px;
-    padding: 4px;
-    outline: none;
-}
-
-QListWidget[listType="settings_nav"]::item {
-    background-color: transparent;
-    border: none;
-    border-radius: ${border_radius.list_item}px;
-    padding: 10px 12px;
-    margin: 2px 0px;
-    color: ${colors.text};
-}
-
-QListWidget[listType="settings_nav"]::item:hover {
-    background-color: ${colors.surface_hover};
-}
-
-QListWidget[listType="settings_nav"]::item:selected {
-    background-color: ${colors.accent};
-    color: ${colors.white};
-}
-
-QStackedWidget[widgetType="settings_stack"] {
-    background-color: ${colors.surface};
-    border: 1px solid ${colors.border};
-    border-radius: ${border_radius.card}px;
-}
-
 QLabel[labelType="info_name"] {
     color: ${colors.text};
     font-weight: bold;
@@ -934,11 +871,14 @@ QLabel[labelType="info_name"] {
 
 QLabel[labelType="original_name"] {
     color: ${colors.text_secondary};
+    padding-left: 66px;
 }
 
 QLabel[labelType="dep_label"] {
     color: ${colors.text};
     background-color: transparent;
+    font-weight: bold;
+    padding: 2px;
 }
 
 QTextEdit[textEditType="note_edit"] {
@@ -965,10 +905,12 @@ QWidget[widgetType="dep_row"] {
     border: 1px solid ${colors.border};
     border-radius: ${border_radius.list_item}px;
     padding: 4px 8px;
+    font-size: ${font_size_large}px;
 }
 
 QWidget[widgetType="dep_row"][isMissing="true"] {
     background-color: ${colors.error_light};
+    border: 1px solid ${colors.error};
     border-color: ${colors.error};
 }
 

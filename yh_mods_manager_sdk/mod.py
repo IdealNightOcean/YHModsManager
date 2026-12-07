@@ -3,6 +3,11 @@ from typing import List, Optional, Dict, Set
 
 from yh_mods_manager_sdk import ModType, ModIssueStatus
 from yh_mods_manager_sdk.enum_extension import EnumExtension
+from .identity import ModIdentity
+from .source import ModSource
+
+
+_ISSUES_BY_NAME = {issue.name: issue for issue in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS}
 
 
 @dataclass
@@ -15,7 +20,6 @@ class ModCustomMeta:
     custom_color: Optional[str] = None
     custom_name: Optional[str] = None
     note: Optional[str] = None
-    ignored_issues: ModIssueStatus = ModIssueStatus.NORMAL
     ignored_issues_set: Set[ModIssueStatus] = field(default_factory=set)
 
     def update_from_data(self, data: dict):
@@ -27,30 +31,18 @@ class ModCustomMeta:
             self.custom_name = data["custom_name"]
         if "note" in data:
             self.note = data["note"]
-        if "ignored_issues" in data:
-            value = data["ignored_issues"]
-            self.ignored_issues = ModIssueStatus(value) if value else ModIssueStatus.NORMAL
-            if self.ignored_issues != ModIssueStatus.NORMAL:
-                for issue in EnumExtension.PREDEFINE_MOD_ISSUES_STATUS:
-                    if self.ignored_issues.has_issue(issue):
-                        self.ignored_issues_set.add(issue)
+        if "ignored_issue_names" in data:
+            self.ignored_issues_set = {_ISSUES_BY_NAME[name] for name in data["ignored_issue_names"]
+                                       if name in _ISSUES_BY_NAME}
 
     def is_issue_ignored(self, issue: "ModIssueStatus") -> bool:
-        if self.ignored_issues is None:
-            return False
-        return self.ignored_issues.has_issue(issue)
+        return issue in self.ignored_issues_set
 
     def ignore_issue(self, issue: "ModIssueStatus") -> None:
-        if self.ignored_issues is None:
-            self.ignored_issues = ModIssueStatus.NORMAL
-        self.ignored_issues |= issue
         self.ignored_issues_set.add(issue)
 
     def unignore_issue(self, issue: "ModIssueStatus") -> None:
         self.ignored_issues_set.discard(issue)
-        self.ignored_issues = ModIssueStatus.NORMAL
-        for status in self.ignored_issues_set:
-            self.ignored_issues |= status
 
 
 @dataclass
@@ -68,7 +60,7 @@ class Mod:
     official_tags: List[str] = field(default_factory=list)
     path: str = ""
     mod_type: ModType = ModType.LOCAL
-    workshop_id: Optional[str] = None
+    source: ModSource = field(default_factory=ModSource)
     preview_image: Optional[str] = None
     description: Optional[str] = None
 
@@ -81,7 +73,6 @@ class Mod:
     order_index: int = 0
     custom_meta: ModCustomMeta = field(default_factory=ModCustomMeta)
 
-    issue_status: ModIssueStatus = ModIssueStatus.NORMAL
     issue_status_set: Set[ModIssueStatus] = field(default_factory=set)
     mod_issues_details: Dict[str, List[str]] = field(default_factory=dict)
 
@@ -91,6 +82,21 @@ class Mod:
 
     _tags_lower: Optional[List[str]] = field(default=None, repr=False, compare=False)
     _note_lower: Optional[str] = None
+
+    identity: Optional[ModIdentity] = None
+
+    def to_reference(self) -> dict:
+        identity = self.identity or ModIdentity((self.original_id or self.id,))
+        return {"id": self.id, "name": self.name or self.original_id or self.id,
+                "original_id": self.original_id, "identity": {"key": list(identity.key)},
+                "source": self.source.to_dict(), "version": self.version}
+
+    @property
+    def reference_ids(self) -> tuple[str, ...]:
+        """Game identifiers accepted in dependency/order/conflict references."""
+        if self.identity is not None and self.identity.reference_ids is not None:
+            return self.identity.reference_ids
+        return (self.original_id,)
 
     @property
     def description_lower(self) -> str:
@@ -155,11 +161,17 @@ class Mod:
     def note_lower(self) -> str:
         if self._note_lower is None:
             self._note_lower = (self.note or "").lower()
-        return self.note_lower
+        return self._note_lower
 
     @note.setter
     def note(self, value: Optional[str]):
         self.custom_meta.note = value
+        self._note_lower = None
+
+    def update_custom_metadata(self, data: dict) -> None:
+        """Load persisted metadata and invalidate fields cached for search."""
+        self.custom_meta.update_from_data(data)
+        self._tags_lower = None
         self._note_lower = None
 
     def __hash__(self):
@@ -182,7 +194,7 @@ class Mod:
         return tag in self.custom_meta.tags
 
     def has_issue(self, issue: ModIssueStatus) -> bool:
-        return self.issue_status.has_issue(issue)
+        return issue in self.issue_status_set
 
     def has_visible_issue(self, issue: ModIssueStatus) -> bool:
         return self.has_issue(issue) and not self.custom_meta.is_issue_ignored(issue)
@@ -215,16 +227,13 @@ class Mod:
             del self.mod_issues_details[key]
 
     def add_issue(self, issue: ModIssueStatus):
-        self.issue_status |= issue
         self.issue_status_set.add(issue)
 
     def remove_issue(self, issue: ModIssueStatus):
         self.issue_status_set.discard(issue)
-        self._rebuild_issue_status()
 
     def clear_issues(self, clear_static: bool = False):
         if clear_static:
-            self.issue_status = ModIssueStatus.NORMAL
             self.issue_status_set.clear()
             self.mod_issues_details.clear()
         else:
@@ -232,40 +241,26 @@ class Mod:
                 self.issue_status_set.discard(issue)
                 self.clear_issue_details(issue)
 
-            self._rebuild_issue_status()
-
-    def _rebuild_issue_status(self):
-        self.issue_status = ModIssueStatus.NORMAL
-        for status in self.issue_status_set:
-            self.issue_status |= status
-
     def has_dynamic_issue(self) -> bool:
-        return self.issue_status.has_dynamic()
+        return any(issue.has_dynamic() for issue in self.issue_status_set)
 
     def has_visible_static_issue(self) -> bool:
-        if not self.issue_status.has_static():
-            return False
         for issue in self.issue_status_set:
             if issue.has_static() and not self.custom_meta.is_issue_ignored(issue):
                 return True
         return False
 
     def has_visible_error_issue(self) -> bool:
-        if not self.issue_status.has_error():
-            return False
         for issue in self.issue_status_set:
             if issue.has_error() and not self.custom_meta.is_issue_ignored(issue):
                 return True
         return False
 
     def has_visible_warning_issue(self) -> bool:
-        if not self.issue_status.has_warning():
-            return False
         for issue in self.issue_status_set:
             if issue.has_warning() and not self.custom_meta.is_issue_ignored(issue):
                 return True
         return False
 
     def has_any_visible_issue(self) -> bool:
-        ignored = self.custom_meta.ignored_issues or ModIssueStatus.NORMAL
-        return bool(self.issue_status ^ ignored)
+        return not self.issue_status_set.issubset(self.custom_meta.ignored_issues_set)

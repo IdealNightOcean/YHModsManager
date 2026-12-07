@@ -1,4 +1,4 @@
-from typing import List
+from collections.abc import Iterable
 
 from PyQt6.QtWidgets import QMessageBox
 
@@ -6,27 +6,21 @@ from ui.i18n import tr
 
 
 class UnsavedChangesMixin:
-    _has_unsaved_changes: bool
-    _saved_enabled_order: List[str]
+    _saved_enabled_order: tuple[str, ...]
 
-    def _mark_saved(self):
-        self._has_unsaved_changes = False
-        self._saved_enabled_order = list(self.mod_service.enabled_mod_order)
-
-    def _mark_unsaved(self):
-        if not self._has_unsaved_changes:
-            self._has_unsaved_changes = True
+    def _mark_saved(self, enabled_order: Iterable[str] | None = None):
+        if enabled_order is None:
+            enabled_order = self.mod_service.enabled_mod_order
+        self._saved_enabled_order = tuple(enabled_order)
 
     def _check_unsaved_changes(self) -> bool:
-        if not self._has_unsaved_changes:
-            return True
-        if self._saved_enabled_order == list(self.mod_service.enabled_mod_order):
-            return True
-        return False
+        return (self._profile_options_draft is None
+                and self._saved_enabled_order == tuple(self.mod_service.enabled_mod_order))
 
     def _prompt_unsaved_changes(self, title_key: str, message_key: str, save_btn_key: str = "save") -> bool:
         if self._check_unsaved_changes():
             return True
+        preview = self._profile_preview_state()
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle(tr(title_key))
         msg_box.setText(tr(message_key))
@@ -35,9 +29,10 @@ class UnsavedChangesMixin:
         discard_btn = msg_box.addButton(tr("discard_changes"), QMessageBox.ButtonRole.DestructiveRole)
         msg_box.exec()
         clicked_btn = msg_box.clickedButton()
+        if preview != self._profile_preview_state():
+            return False
         if clicked_btn == save_btn:
-            self._save_current_profile()
-            return True
+            return self._save_current_profile()
         elif clicked_btn == discard_btn:
             return True
         return False
@@ -56,18 +51,15 @@ class UnsavedChangesMixin:
             "save"
         )
 
-    def closeEvent(self, event):
+    def _prepare_close(self) -> bool:
         if not self._prompt_unsaved_changes_for_exit():
-            event.ignore()
-            return
-        if not self.isMaximized():
-            self.config_manager.set_window_size(self.width(), self.height())
-        self.config_manager.set_window_maximized(self.isMaximized())
+            return False
+        if not self.mod_manager.save_metadata():
+            QMessageBox.warning(self, tr("error_title"), tr("error_save_profile"))
+            return False
+        maximized = self.isMaximized()
+        self.config_manager.save_window_state(maximized, None if maximized else (self.width(), self.height()))
 
-        if self.game_adapter:
-            self.config_manager.save_current_state(
-                game_id=self.game_adapter.game_id,
-                profile_name=self.current_profile_name
-            )
-        self.mod_manager.save_metadata()
-        event.accept()
+        if self.game_adapter and not self.config_manager.save_profile_selection():
+            self._offer_profile_selection_retry()
+        return True

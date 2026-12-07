@@ -21,5 +21,16 @@
 /yh_mods_manager_sdk/yh_mods_manager_sdk.egg-info/
 
 /debug.log
+/docs/debug.log
 /config/app_settings.json
 /config/user_config.json
+/config/plugin_diagnostics.json
+
+/tests/*
+!/tests/regression/
+/tests/regression/*
+!/tests/regression/__init__.py
+!/tests/regression/test_*.py
+!/tests/integration/
+/tests/integration/*
+!/tests/integration/check_plugin_delivery.py

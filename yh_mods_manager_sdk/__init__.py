@@ -5,7 +5,7 @@ VibeUI Plugin SDK
 插件开发者只需安装此SDK即可开发插件，无需获取主程序源码。
 
 安装方式：
-    pip install vibe-ui-plugin-sdk
+    pip install yh_mods_manager_sdk-2.0.2-py3-none-any.whl
 
 使用示例：
     from yh_mods_manager_sdk import FeaturePlugin, PluginEventType, Mod, ListType
@@ -51,8 +51,15 @@ from .events import (
     EventHandler,
     get_event_bus,
 )
-from .menu import PluginMenuItem, PluginType
+from .menu import (
+    GameSettingChoice, ItemDetails, PluginMenuItem, PluginPage, PluginPageContext, PluginType,
+    ProfileExport, ProfileImporter, ToggleListEntry,
+)
+from .identity import ModIdentity
+from .source import ModSource
 from .mod import Mod, ModCustomMeta
+from .analysis import (ModSnapshot, ScanSnapshot, AnalysisInput, IssueReport,
+                       TaskContext, BackgroundAnalyzer, VersionCompatibilityAnalyzer)
 from .plugin_base import (
     PluginBase,
     GameAdapter,
@@ -63,7 +70,9 @@ from .plugin_base import (
 from .protocols import (
     ManagerCollectionProtocol,
     ConfigManagerProtocol,
+    ModQueryProtocol,
     ModManagerProtocol,
+    SaveImportContextProtocol,
     GameMetadataManagerProtocol,
     ModMetadataManagerProtocol,
     HighlightRuleManagerProtocol,
@@ -73,6 +82,16 @@ from .protocols import (
     ThemeManagerProtocol,
 )
 from .utils import ModIDUtils, PlatformUtils, PluginResult
+from .ui_enums import (
+    PropertyName,
+    ButtonType,
+    ToggleState,
+    MissingState,
+    HoverState,
+    LaunchMethod,
+    EventSource,
+    BadgeType,
+)
 from .plugin_packer import (
     PluginPacker,
     pack_plugin,
@@ -81,14 +100,18 @@ from .plugin_packer import (
     PLUGIN_MANIFEST,
 )
 
-__version__ = "1.0.0"
+__version__ = "2.0.2"
 
 __all__ = [
     # Types
     'Mod',
+    'ModIdentity',
+    'ModSource',
     'ModType',
     'ModIssueStatus',
     'ModCustomMeta',
+    'ModSnapshot', 'ScanSnapshot', 'AnalysisInput', 'IssueReport', 'TaskContext', 'BackgroundAnalyzer',
+    'VersionCompatibilityAnalyzer',
     'ListItemState',
     'ListType',
     'Platform',
@@ -111,7 +134,14 @@ __all__ = [
     'ModProfile',
 
     # Menu
+    'ItemDetails',
     'PluginMenuItem',
+    'PluginPage',
+    'PluginPageContext',
+    'ProfileExport',
+    'ProfileImporter',
+    'GameSettingChoice',
+    'ToggleListEntry',
     'PluginType',
 
     # Events
@@ -124,7 +154,9 @@ __all__ = [
     # Protocols
     'ManagerCollectionProtocol',
     'ConfigManagerProtocol',
+    'ModQueryProtocol',
     'ModManagerProtocol',
+    'SaveImportContextProtocol',
     'GameMetadataManagerProtocol',
     'ModMetadataManagerProtocol',
     'HighlightRuleManagerProtocol',
@@ -144,6 +176,16 @@ __all__ = [
     'ModIDUtils',
     'PlatformUtils',
     'PluginResult',
+
+    # UI Enums
+    'PropertyName',
+    'ButtonType',
+    'ToggleState',
+    'MissingState',
+    'HoverState',
+    'LaunchMethod',
+    'EventSource',
+    'BadgeType',
 
     # Plugin Packer
     'PluginPacker',

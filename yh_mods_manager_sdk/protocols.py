@@ -5,13 +5,13 @@
 运行时由主程序提供具体实现。这实现了插件与主程序的完全解耦。
 """
 
-from typing import Any, Callable, Dict, List, Optional, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, TYPE_CHECKING
 
 from yh_mods_manager_sdk.config import GamePaths
 
 if TYPE_CHECKING:
     from . import Mod
-    from .config import ModMetadata, GameMetadata
+    from .config import ModMetadata, GameMetadata, ModProfile
 
 
 class IdComparerProtocol(Protocol):
@@ -27,6 +27,20 @@ class IdComparerProtocol(Protocol):
 
     def find_matching_id(self, target_id: str, id_list: List[str]) -> Optional[str]:
         """在ID列表中查找匹配的ID"""
+        ...
+
+    def resolve_original_id(self, original_id: str, enabled_set: Optional[Set[str]] = None,
+                            prefer_steam: bool = False) -> Optional[str]:
+        """Resolve a game reference or plugin-defined alias to a manager ID."""
+        ...
+
+    def get_all_mod_ids_by_original_id(self, original_id: str,
+                                       enabled_set: Optional[Set[str]] = None) -> List[str]:
+        """Return all candidates for a game reference or alias."""
+        ...
+
+    def has_original_id(self, original_id: str) -> bool:
+        """Whether a game reference or alias exists in the scan."""
         ...
 
 
@@ -65,11 +79,29 @@ class ConfigManagerProtocol(Protocol):
         """获取游戏路径配置"""
         ...
 
+    def get_active_profile(self) -> Optional["ModProfile"]:
+        """Return the saved profile selected for the active game."""
+        ...
 
-class ModManagerProtocol(Protocol):
-    """Mod管理器协议"""
+    def get_last_profile_name(self) -> str:
+        """Return the name of the selected profile for the active game."""
+        ...
 
-    id_comparer: IdComparerProtocol
+    def get_game_setting(self, key: str, default: Any = None) -> Any:
+        """Read a setting scoped to the active game."""
+        ...
+
+
+class ModQueryProtocol(Protocol):
+    """查询当前会话或存档导入快照中的 Mod。"""
+
+    @property
+    def id_comparer(self) -> Optional[IdComparerProtocol]:
+        ...
+
+    @property
+    def game_version(self) -> str:
+        ...
 
     def get_all_mods(self) -> List["Mod"]:
         """获取所有Mod"""
@@ -87,6 +119,13 @@ class ModManagerProtocol(Protocol):
         """根据ID获取Mod"""
         ...
 
+
+class ModManagerProtocol(ModQueryProtocol, Protocol):
+    """Mod 查询与命令。查询返回独立数据，命令在应用线程执行。"""
+
+    def is_mod_enabled(self, mod_id: str) -> bool:
+        ...
+
     def enable_mod(self, mod_id: str) -> bool:
         """启用Mod"""
         ...
@@ -96,7 +135,7 @@ class ModManagerProtocol(Protocol):
         ...
 
     def move_mod(self, mod_id: str, new_index: int) -> bool:
-        """移动Mod到新位置"""
+        """移动已启用的 Mod 到从零开始的索引位置。"""
         ...
 
     def get_mod_count(self) -> int:
@@ -133,6 +172,26 @@ class ModMetadataManagerProtocol(Protocol):
 
     def get_all_metadata(self) -> Dict[str, "ModMetadata"]:
         """获取所有Mod元数据"""
+        ...
+
+
+class SaveImportContextProtocol(Protocol):
+    """后台存档导入可使用的会话查询快照。"""
+
+    @property
+    def id_comparer(self) -> Optional[IdComparerProtocol]:
+        ...
+
+    def get_config_manager(self) -> ConfigManagerProtocol:
+        ...
+
+    def get_mod_manager(self) -> ModQueryProtocol:
+        ...
+
+    def get_game_metadata_manager(self) -> GameMetadataManagerProtocol:
+        ...
+
+    def get_mod_metadata_manager(self) -> ModMetadataManagerProtocol:
         ...
 
 
@@ -188,6 +247,14 @@ class ModFilterManagerProtocol(Protocol):
 
     def unregister_plugin_filters(self, plugin_id: str) -> int:
         """注销插件的所有过滤规则"""
+        ...
+
+    def activate_rule(self, rule_id: str, plugin_id: str) -> bool:
+        """将已注册的规则应用到主窗口的 Mod 列表。"""
+        ...
+
+    def deactivate_rule(self, rule_id: str, plugin_id: str) -> bool:
+        """停止在主窗口应用指定规则。"""
         ...
 
     def filter_mods(self, mods: List["Mod"]) -> List["Mod"]:

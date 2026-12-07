@@ -1,0 +1,28 @@
+{
+  "id": "green",
+  "name": "Green",
+  "version": "1.0.0",
+  "author": "YHModsManager",
+  "extends": "light",
+  "colors": {
+    "background": "#F3FAF5",
+    "surface_light": "#E7F5EC",
+    "surface_lighter": "#D5EBDD",
+    "surface_hover": "#C2E2CB",
+    "surface_selected": "#276749",
+    "surface_selected_hover": "#2F855A",
+    "border": "#B6D7C1",
+    "border_light": "#D5EBDD",
+    "border_focus": "#276749",
+    "text": "#193326",
+    "text_secondary": "#4B6B57",
+    "accent": "#276749",
+    "accent_hover": "#2F855A",
+    "accent_pressed": "#22543D",
+    "accent_light": "#9AE6B4",
+    "success": "#276749",
+    "enabled_mod": "#276749",
+    "drop_indicator": "#276749",
+    "status_normal": "#276749"
+  }
+}
