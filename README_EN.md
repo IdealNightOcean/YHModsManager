@@ -307,7 +307,7 @@ If your game is missing from the list, use **Settings → Plugin Management → 
 
 Back up the old `config`, `game_data`, and `plugins` folders, then extract the 2.0 ZIP to a new folder. Recreate 1.1.1 mod profiles in the new app. Old mod tags and notes may no longer match their mods because the identifiers changed. Back up the game's own mod list before applying changes from 2.0 so you can restore it if needed.
 
-Download 2.0.0 and previews manually from the releases page. Each ZIP contains instructions for first launch and how to return to the old version.
+Download 2.0.0 manually from the releases page, which also hosts preview builds. Each ZIP contains instructions for first launch and how to return to the old version.
 
 ---
 

@@ -44,11 +44,11 @@ python "$pluginRepo/pack_plugins.py"
 
 `build.py` 生成 `dist/preview/<版本>/YHModsManager-preview.exe`，`pack_plugins.py` 在插件仓库的 `plugins/` 下生成 `.vpkg` 文件。制作交付 ZIP 时，把 EXE、预发行说明、构建来源和许可证放在根目录，随包游戏插件放在 `plugins/game/`，随包功能插件放在 `plugins/feature/`。保留两仓库的对应源码、SDK wheel 和 `SHA256SUMS.txt` 作为独立的发布附件。
 
-从最终 ZIP 解压到新的可写目录，验收启动、插件加载和模组方案保存。GitHub Release 标记为 **Pre-release**，发布说明明确指出 Windows ZIP 是用户下载入口。预发行包通过发布页手动更新，发布时继续使用现有的稳定版 `version.json`。
+从最终 ZIP 解压到新的可写目录，验收启动、插件加载和模组方案保存。GitHub Release 标记为 **Pre-release**，发布说明明确指出 Windows ZIP 是用户下载入口。预发行包通过发布页分发，更新检查仍读取正式版清单。
 
 ## 生成正式版更新清单
 
-正式版从 GitHub Pages 读取仓库根目录的 `version.json`。允许程序内更新的版本先填入平台的 HTTPS 下载地址，再用实际上传的 ZIP 生成文件名、大小和 SHA-256。
+源码运行与所有构建均读取远端 `main` 的 `version.json`。允许程序内更新的版本先填入平台的 HTTPS 下载地址，再用实际上传的 ZIP 生成文件名、大小和 SHA-256。
 
 ```powershell
 python scripts/update_release_manifest.py windows dist/YHModsManager_vX.Y.Z_Windows.zip

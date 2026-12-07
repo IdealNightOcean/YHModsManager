@@ -29,12 +29,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Set up Python for release manifest
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Generate update manifest from published assets
-        run: python scripts/update_release_manifest.py --from-release
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Build with Jekyll
@@ -43,7 +37,9 @@ jobs:
           source: ./
           destination: ./_site
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ./_site
 
   # Deployment job
   deploy:

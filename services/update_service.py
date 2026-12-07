@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 from typing import Callable, List, Optional, Tuple
 
@@ -28,29 +29,14 @@ from yh_mods_manager_sdk.enum_types import Platform
 logger = logging.getLogger(__name__)
 
 
-class _NoUpdateRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
-        return None
-
-
-def _valid_update_url(url: str, channel: str) -> bool:
+def _valid_update_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
     try:
         address = urllib.parse.urlsplit(url)
-        if channel == "dev":
-            return (address.scheme == "http" and address.hostname == "127.0.0.1"
-                    and address.port is not None and address.username is None)
-        return channel == "stable" and address.scheme == "https" and bool(address.hostname)
+        return address.scheme == "https" and bool(address.hostname)
     except ValueError:
         return False
-
-
-def _open_update_url(request, channel: str, *, timeout: int):
-    if channel == "dev":
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUpdateRedirect())
-        return opener.open(request, timeout=timeout)
-    return urllib.request.urlopen(request, timeout=timeout)
 
 
 @dataclass
@@ -64,7 +50,11 @@ class UpdateInfo:
     sha256: str = ""
     breaking_change: bool = False
     release_url: str = ""
-    channel: str = "stable"
+    manual_install_only: bool = False
+
+    @property
+    def requires_manual_installation(self) -> bool:
+        return self.breaking_change or self.manual_install_only
 
 
 @dataclass
@@ -100,7 +90,6 @@ class UpdateService:
 
     def __init__(self, *, app_info=None, cache_duration: int | None = None):
         self._app_info = app_info if app_info is not None else get_app_info()
-        self._channel = self._app_info.get("update_channel", "stable")
         self._cache_duration = (cache_duration if cache_duration is not None
                                 else self._app_info.get("update_check_cache_seconds", 600))
         self._remote_data_cache: Optional[Tuple[float, dict]] = None
@@ -109,10 +98,7 @@ class UpdateService:
         return self._app_info["current_version"]
 
     def get_version_check_url(self) -> str:
-        if self._channel == "preview":
-            return ""
-        key = "dev_version_check_url" if self._channel == "dev" else "version_check_url"
-        return self._app_info.get(key, "")
+        return self._app_info.get("version_check_url", "")
 
     def get_github_repo(self) -> str:
         return self._app_info["github_repo"]
@@ -130,21 +116,21 @@ class UpdateService:
                 return cached_data
 
         check_url = self.get_version_check_url()
-        if self._channel == "preview":
+        if not check_url:
             return None
         try:
-            if not _valid_update_url(check_url, self._channel):
+            if not _valid_update_url(check_url):
                 raise ValueError("Invalid update manifest URL")
             req = urllib.request.Request(check_url)
             req.add_header("User-Agent", "YHModsManager-Version-Checker")
             req.add_header("Cache-Control", "no-cache")
 
-            with _open_update_url(req, self._channel, timeout=10) as response:
+            with urllib.request.urlopen(req, timeout=10) as response:
                 data = json.loads(response.read().decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("Update manifest must be a JSON object")
-            if data.get("channel") != self._channel:
-                raise ValueError("Update manifest belongs to another channel")
+            if data.get("channel") != "stable":
+                raise ValueError("Expected the stable update manifest")
 
             self._remote_data_cache = (time.monotonic(), data)
             return data
@@ -180,9 +166,9 @@ class UpdateService:
 
             if self._compare_versions(latest_version, current_version) > 0:
                 breaking_change = self._is_breaking_update(data, current_version, latest_version)
-                current_platform = Platform.current().value
+                platform = Platform.current()
                 platforms = data.get("platforms", {})
-                platform_info = platforms.get(current_platform) if isinstance(platforms, dict) else None
+                platform_info = platforms.get(platform.value) if isinstance(platforms, dict) else None
                 if not isinstance(platform_info, dict):
                     platform_info = {}
 
@@ -192,16 +178,14 @@ class UpdateService:
                 file_size = platform_info.get("file_size", 0)
                 if not breaking_change:
                     if not download_url:
-                        logger.warning("No download available for platform: %s", current_platform)
+                        logger.warning("No download available for platform: %s", platform.value)
                         return False, None
                     if (not self._valid_sha256(checksum)
                             or not self._valid_download_name(filename)
-                            or not _valid_update_url(download_url, self._channel)
+                            or not _valid_update_url(download_url)
                             or type(file_size) is not int or file_size < 0):
                         raise ValueError("Update manifest has invalid download information")
 
-                release_url = (urllib.parse.urljoin(self.get_version_check_url(), ".")
-                               if self._channel == "dev" else f"https://github.com/{self.get_github_repo()}/releases")
                 return True, UpdateInfo(
                     version=latest_version,
                     release_date=data.get("release_date", ""),
@@ -211,8 +195,8 @@ class UpdateService:
                     file_name=filename,
                     sha256=checksum,
                     breaking_change=breaking_change,
-                    release_url=release_url,
-                    channel=self._channel,
+                    release_url=f"https://github.com/{self.get_github_repo()}/releases",
+                    manual_install_only=not (platform.is_windows() and self._get_current_exe_path()),
                 )
 
             return False, None
@@ -224,7 +208,9 @@ class UpdateService:
             return False, None
 
     def _is_breaking_update(self, data: dict, current: str, latest: str) -> bool:
-        if self._version_parts(latest)[0] > self._version_parts(current)[0] or data.get("breaking_change") is True:
+        latest_numbers, _ = self._parse_version(latest)
+        current_numbers, _ = self._parse_version(current)
+        if latest_numbers[0] > current_numbers[0] or data.get("breaking_change") is True:
             return True
         changelog = data.get("changelog", [])
         if not isinstance(changelog, list):
@@ -238,25 +224,24 @@ class UpdateService:
         return False
 
     @staticmethod
-    def _version_parts(value: str) -> List[int]:
-        match = re.fullmatch(r"[vV]?([0-9]+(?:\.[0-9]+)*)", value.strip())
-        return [int(part) for part in match[1].split(".")] if match else [0]
+    def _parse_version(value: str) -> tuple[list[int], tuple[bool, int]]:
+        match = re.fullmatch(r"[vV]?([0-9]+(?:\.[0-9]+)*)(?:-rc\.([1-9][0-9]*))?", value.strip())
+        if not match:
+            return [0], (True, 0)
+        numbers = [int(part) for part in match[1].split(".")]
+        rc_number = int(match[2]) if match[2] else 0
+        return numbers, (rc_number == 0, rc_number)
 
     @classmethod
     def _compare_versions(cls, v1: str, v2: str) -> int:
-        parts1 = cls._version_parts(v1)
-        parts2 = cls._version_parts(v2)
-
-        max_len = max(len(parts1), len(parts2))
-        parts1.extend([0] * (max_len - len(parts1)))
-        parts2.extend([0] * (max_len - len(parts2)))
-
-        for p1, p2 in zip(parts1, parts2):
-            if p1 > p2:
-                return 1
-            elif p1 < p2:
-                return -1
-        return 0
+        parts1, release1 = cls._parse_version(v1)
+        parts2, release2 = cls._parse_version(v2)
+        for p1, p2 in zip_longest(parts1, parts2, fillvalue=0):
+            if p1 != p2:
+                return 1 if p1 > p2 else -1
+        if release1 == release2:
+            return 0
+        return 1 if release1 > release2 else -1
 
     @staticmethod
     def download_update(
@@ -267,12 +252,12 @@ class UpdateService:
     ) -> Optional[str]:
         if cancelled and cancelled():
             return None
-        if update_info.breaking_change:
-            logger.info("Breaking updates require manual installation")
+        if update_info.requires_manual_installation:
+            logger.info("This update requires manual installation")
             return None
         if (not UpdateService._valid_sha256(update_info.sha256)
                 or not UpdateService._valid_download_name(update_info.file_name)
-                or not _valid_update_url(update_info.download_url, update_info.channel)):
+                or not _valid_update_url(update_info.download_url)):
             logger.error("Invalid update metadata")
             return None
 
@@ -288,9 +273,9 @@ class UpdateService:
             req = urllib.request.Request(update_info.download_url)
             req.add_header("User-Agent", "YHModsManager-Update-Downloader")
 
-            with _open_update_url(req, update_info.channel, timeout=60) as response:
-                if not _valid_update_url(response.geturl(), update_info.channel):
-                    raise ValueError("Update download redirected outside its channel")
+            with urllib.request.urlopen(req, timeout=60) as response:
+                if not _valid_update_url(response.geturl()):
+                    raise ValueError("Update download redirected outside HTTPS")
                 total_size = int(response.headers.get("Content-Length", update_info.file_size))
                 downloaded = 0
                 chunk_size = 8192

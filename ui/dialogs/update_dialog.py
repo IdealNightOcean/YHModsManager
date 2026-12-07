@@ -179,7 +179,7 @@ class UpdateCheckDialog(QDialog):
         self._progress_bar.setVisible(True)
         self._action_btn.setEnabled(False)
         self._cancel_btn.setVisible(True)
-        worker = BackgroundTaskWorker(lambda: self._update_service.check_for_updates(raise_on_error=True), self)
+        worker = BackgroundTaskWorker(lambda: self._update_service.check_for_updates(force=True, raise_on_error=True), self)
         self._start_task(worker, lambda result: self._on_check_finished(*result), self._on_check_error)
 
     def _on_check_finished(self, has_update: bool, update_info: Optional[UpdateInfo]):
@@ -206,6 +206,7 @@ class UpdateCheckDialog(QDialog):
 
         if update_info.breaking_change:
             self._info_layout.addWidget(_breaking_update_notice())
+        if update_info.requires_manual_installation:
             self._cancel_btn.setText(tr("update_release_page"))
             self._cancel_btn.clicked.disconnect()
             self._cancel_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(update_info.release_url)))
@@ -237,7 +238,7 @@ class UpdateCheckDialog(QDialog):
 
     def _start_download(self):
         if (self._worker is not None or self._updating or not self._update_info
-                or self._update_info.breaking_change):
+                or self._update_info.requires_manual_installation):
             return
 
         self._status_label.setText(tr("update_downloading"))
@@ -473,7 +474,7 @@ class UpdateNotificationDialog(QDialog):
 
         btn_layout.addStretch()
 
-        if not self._update_info.breaking_change:
+        if not self._update_info.requires_manual_installation:
             update_btn = QPushButton(tr("update_now"))
             update_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.PRIMARY.value)
             update_btn.clicked.connect(self.accept)

@@ -15,7 +15,6 @@ parser.add_argument('--channel', choices=('stable', 'dev', 'preview'), default='
 parser.add_argument('--version')
 args = parser.parse_args()
 app_info = json.loads((Path(CONFIG_ROOT) / 'app_info.json').read_text(encoding='utf-8'))
-app_info['update_channel'] = args.channel
 if args.version:
     app_info['current_version'] = args.version
 app_info_path = Path(workpath) / 'app_info.json'

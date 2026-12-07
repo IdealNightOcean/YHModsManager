@@ -1,3 +1,5 @@
+import io
+import json
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -10,6 +12,7 @@ from ui.dialogs.about_dialog import AboutDialog
 from ui.dialogs.update_dialog import UpdateCheckDialog
 from ui.i18n import tr
 from utils.app_info import get_app_info
+from yh_mods_manager_sdk import Platform
 
 
 class UpdateTaskTests(unittest.TestCase):
@@ -17,19 +20,61 @@ class UpdateTaskTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_preview_build_omits_update_actions_and_never_uses_a_feed(self):
-        app_info = dict(get_app_info(), update_channel="preview", current_version="2.0.0-rc.1")
-        service = UpdateService(app_info=app_info)
+    def test_source_and_packaged_builds_use_the_same_main_manifest(self):
+        manifest = {
+            "channel": "stable", "latest_version": "2.0.1",
+            "changelog": [{"version": "2.0.1", "date": "2026-12-07", "changes": ["Published"]}],
+            "platforms": {"windows": {
+                "download_url": "https://example.com/update.zip", "file_name": "update.zip",
+                "sha256": "a" * 64, "file_size": 12,
+            }},
+        }
+        builds = (
+            (None, "2.0.0"),
+            ("YHModsManager-dev.exe", "2.0.0.1"),
+            ("YHModsManager-preview.exe", "2.0.1-rc.1"),
+            ("YHModsManager.exe", "2.0.0"),
+        )
+        for executable, current in builds:
+            service = UpdateService(app_info=dict(get_app_info(), current_version=current))
+            with (self.subTest(executable=executable),
+                  patch.object(service, "_get_current_exe_path", return_value=executable),
+                  patch.object(Platform, "current", return_value=Platform.WINDOWS),
+                  patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(manifest).encode())) as open_url):
+                available, info = service.check_for_updates(raise_on_error=True)
+                self.assertTrue(available)
+                self.assertEqual(info.version, "2.0.1")
+                self.assertEqual(info.requires_manual_installation, executable is None)
+                self.assertEqual(service.get_changelog_entries()[0].version, "2.0.1")
+                open_url.assert_called_once()
+                request = open_url.call_args.args[0]
+                self.assertEqual(request.full_url,
+                                 "https://raw.githubusercontent.com/IdealNightOcean/YHModsManager/main/version.json")
+
+    def test_release_candidate_uses_its_base_version_to_compare_stable_releases(self):
+        self.assertGreater(UpdateService._compare_versions("2.0.0", "2.0.0-rc.1"), 0)
+        self.assertLess(UpdateService._compare_versions("2.0.0", "2.1.0-rc.1"), 0)
+        self.assertGreater(UpdateService._compare_versions("2.0.0-rc.10", "2.0.0-rc.2"), 0)
+
+    def test_about_keeps_update_actions_available_in_source_runs(self):
+        service = UpdateService()
         with patch("ui.dialogs.about_dialog.get_update_service", return_value=service):
             dialog = AboutDialog()
             self.addCleanup(dialog.close)
             actions = [button.text() for button in dialog.findChildren(QPushButton)]
-            self.assertNotIn(tr("about_check_update"), actions)
-            self.assertNotIn(tr("about_changelog"), actions)
+            self.assertIn(tr("about_check_update"), actions)
+            self.assertIn(tr("about_changelog"), actions)
 
-        with patch("services.update_service._open_update_url") as open_url:
-            self.assertEqual(service.check_for_updates(force=True, raise_on_error=True), (False, None))
-            self.assertEqual(service.get_changelog_entries(), [])
+    def test_source_update_links_to_release_without_running_the_installer(self):
+        info = UpdateInfo("2.1.0", "", "", "https://example.com/update.zip", 0, "update.zip",
+                          release_url="https://example.com/releases", manual_install_only=True)
+        dialog = UpdateCheckDialog(update_info=info)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog._cancel_btn.text(), tr("update_release_page"))
+        with patch("urllib.request.urlopen") as open_url:
+            dialog._start_download()
+            self.assertIsNone(dialog._worker)
+            self.assertIsNone(UpdateService.download_update(info))
             open_url.assert_not_called()
 
     def finish_dialog(self, dialog, release):
@@ -70,7 +115,9 @@ class UpdateTaskTests(unittest.TestCase):
     def test_accept_during_check_keeps_its_result_after_the_worker_finishes(self):
         started, release = threading.Event(), threading.Event()
 
-        def check(**_):
+        def check(*, force, raise_on_error):
+            self.assertTrue(force)
+            self.assertTrue(raise_on_error)
             started.set()
             release.wait(5)
             return False, None

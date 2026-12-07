@@ -4,19 +4,12 @@
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
-import zipfile
-from datetime import date
 from pathlib import Path
-from urllib.parse import urljoin
-
-from scripts.update_release_manifest import write_manifest
 
 ROOT = Path(__file__).resolve().parent
 
@@ -31,35 +24,6 @@ def default_channel() -> str:
     if branch:
         return "stable" if branch == "main" else "dev"
     return "stable" if os.environ.get("GITHUB_REF") == "refs/heads/main" else "dev"
-
-
-def write_dev_update(executable: Path, feed: Path, version: str, manifest_url: str) -> Path:
-    feed.mkdir(parents=True, exist_ok=True)
-    name = f"YHModsManager-dev-v{version}-Windows.zip"
-    package = feed / name
-    with tempfile.TemporaryDirectory(dir=feed) as work:
-        candidate = Path(work) / name
-        with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(executable, executable.name)
-        with candidate.open("rb") as stream:
-            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-            size = os.fstat(stream.fileno()).st_size
-        candidate.replace(package)
-
-    manifest = feed / "version.json"
-    write_manifest(manifest, {
-        "channel": "dev",
-        "latest_version": version,
-        "release_date": date.today().isoformat(),
-        "release_notes": f"Dev build {version}",
-        "platforms": {"windows": {
-            "download_url": urljoin(manifest_url, name),
-            "file_name": name,
-            "file_size": size,
-            "sha256": checksum,
-        }},
-    })
-    return manifest
 
 
 def check_pyinstaller():
@@ -100,7 +64,7 @@ def build():
     """执行打包"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", choices=("stable", "dev", "preview"), help="默认由 Git 分支决定")
-    parser.add_argument("--version", help="指定预发行版本，或生成指定版本的 Windows dev 本地更新包")
+    parser.add_argument("--version", help="指定 dev 或 preview 构建的版本号")
     args = parser.parse_args()
     channel = args.channel or default_channel()
     app_info = json.loads((ROOT / "config" / "app_info.json").read_text(encoding="utf-8"))
@@ -111,8 +75,8 @@ def build():
     else:
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
             parser.error("版本必须是以句点分隔的数字，例如 1.1.1.2")
-        if args.version is not None and (channel != "dev" or sys.platform != "win32"):
-            parser.error("--version 用于 Windows dev 更新构建或 preview 构建")
+        if args.version is not None and channel == "stable":
+            parser.error("正式版版本由 config/app_info.json 指定")
 
     if not check_pyinstaller():
         sys.exit(1)
@@ -141,9 +105,6 @@ def build():
     name = "YHModsManager" if channel == "stable" else f"YHModsManager-{channel}"
     executable = output / (name + ".exe" if sys.platform == "win32" else name)
     print(f"打包成功: {executable}")
-    if channel == "dev" and args.version is not None:
-        manifest = write_dev_update(executable, dist / "dev-updates", version, app_info["dev_version_check_url"])
-        print(f"本地更新清单: {manifest}")
 
 
 if __name__ == "__main__":

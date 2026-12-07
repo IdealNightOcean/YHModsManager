@@ -46,11 +46,11 @@ python "$pluginRepo/pack_plugins.py"
 
 `build.py` produces `dist/preview/<version>/YHModsManager-preview.exe`. `pack_plugins.py` writes `.vpkg` files under `plugins/` in the companion repository. Put the EXE, release notes, build provenance, and license files at the root of the distribution ZIP. Put bundled game plugins under `plugins/game/` and bundled feature plugins under `plugins/feature/`. Attach the corresponding sources for both repositories, the SDK wheel, and `SHA256SUMS.txt` as separate release assets.
 
-Extract the final ZIP to a fresh writable folder and verify startup, plugin loading, and profile saves. Mark the GitHub release as a **Pre-release** and identify the Windows ZIP as the user download. Preview updates are manual downloads from the release page. Keep the existing stable `version.json` in use when publishing a preview.
+Extract the final ZIP to a fresh writable folder and verify startup, plugin loading, and profile saves. Mark the GitHub release as a **Pre-release** and identify the Windows ZIP as the user download. Distribute previews through the release page. Preview builds check the stable manifest for updates.
 
 ## Generating the stable update manifest
 
-Stable builds read the root `version.json` from GitHub Pages. For a release that supports in-app updates, set its platform's HTTPS asset URL in `version.json`, then use the uploaded ZIP to fill in the filename, size, and SHA-256.
+Source runs and all builds read `version.json` from the remote `main` branch. For a release that supports in-app updates, set its platform's HTTPS asset URL in `version.json`, then use the uploaded ZIP to fill in the filename, size, and SHA-256.
 
 ```powershell
 python scripts/update_release_manifest.py windows dist/YHModsManager_vX.Y.Z_Windows.zip

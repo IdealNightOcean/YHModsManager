@@ -479,7 +479,7 @@ class MainWindow(
             return
         if disable_checks and not self.config_manager.set_update_check_disabled(True):
             QMessageBox.warning(self, tr("error_title"), tr("error_save_settings"))
-        if accepted and not self._close_prepared and not update_info.breaking_change:
+        if accepted and not self._close_prepared and not update_info.requires_manual_installation:
             dialog = UpdateCheckDialog(self, update_info=update_info)
             try:
                 dialog.exec()

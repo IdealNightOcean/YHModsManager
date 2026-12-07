@@ -1,11 +1,19 @@
 {
   "channel": "stable",
-  "latest_version": "2.0.0",
+  "latest_version": "2.1.0",
   "release_date": "2026-12-07",
-  "breaking_change": true,
-  "release_notes": "这是一次破坏性更新。请备份旧版数据，从 GitHub Releases 下载 Windows x64 ZIP 并完整解压到新目录。v1.1.1 的模组方案需要重建，第三方插件需要 SDK 2 版本。",
-  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.0.0",
+  "release_notes": "统一更新检查与更新日志的来源，修复 GitHub Pages 产物发布，并改进候选版与正式版的版本比较。请前往发布页获取 Windows x64 便携包。",
+  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.1.0",
   "changelog": [
+    {
+      "version": "2.1.0",
+      "date": "2026-12-07",
+      "changes": [
+        "源码运行和各构建统一从远端 main 读取正式更新清单和更新日志。",
+        "修复 GitHub Pages 产物上传，直接发布 main 中的版本清单。",
+        "改进候选版和正式版的版本比较，直接运行源码时可从更新提示前往发布页。"
+      ]
+    },
     {
       "version": "2.0.0",
       "date": "2026-12-07",

@@ -2,7 +2,6 @@
 
 import json
 import logging
-import sys
 from functools import lru_cache
 from pathlib import PureWindowsPath
 from types import MappingProxyType
@@ -15,9 +14,7 @@ logger = logging.getLogger(__name__)
 _DEFAULTS = {
     "tool_name": "Mods Manager",
     "current_version": "1.0.0",
-    "version_check_url": "https://idealnightocean.github.io/YHModsManager/version.json",
-    "dev_version_check_url": "http://127.0.0.1:8765/version.json",
-    "update_channel": "stable",
+    "version_check_url": "https://raw.githubusercontent.com/IdealNightOcean/YHModsManager/main/version.json",
     "update_check_cache_seconds": 600,
     "github_repo": "IdealNightOcean/YHModsManager",
     "license": "AGPL v3",
@@ -73,8 +70,6 @@ def get_app_info() -> Mapping[str, Any]:
     except (OSError, ValueError) as error:
         logger.debug("Using default app info: %s", error)
         data = {}
-    if not getattr(sys, "frozen", False):
-        data["update_channel"] = "dev"
     merged = _merge_defaults(_DEFAULTS, data)
     for key, fallback in _DEFAULTS["app_paths"].items():
         if not all(_safe_path_part(part) for part in merged["app_paths"][key]):
