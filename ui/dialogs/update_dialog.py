@@ -53,7 +53,13 @@ class ChangelogDialog(QDialog):
         content_layout = QVBoxLayout(content_widget)
         content_layout.setSpacing(16)
 
-        entries = self._update_service.get_changelog_entries(self._limit)
+        # Startup and manual update checks populate the shared online cache.
+        entries = self._update_service.get_changelog_entries(self._limit, refresh=False)
+        if not entries:
+            release_btn = QPushButton(tr("update_release_page"))
+            release_url = f"https://github.com/{self._update_service.get_github_repo()}/releases"
+            release_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(release_url)))
+            content_layout.addWidget(release_btn)
 
         for i, entry in enumerate(entries):
             entry_widget = self._create_changelog_entry(entry)

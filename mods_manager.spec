@@ -44,6 +44,7 @@ a = Analysis(
     pathex=[PROJECT_ROOT],
     binaries=[],
     datas=[
+        (os.path.join(PROJECT_ROOT, 'version.json'), '.'),
         (str(app_info_path), 'config'),
         (os.path.join(CONFIG_ROOT, 'log_config.json'), 'config'),
         (os.path.join(CONFIG_ROOT, 'ui_constants.json'), 'config'),

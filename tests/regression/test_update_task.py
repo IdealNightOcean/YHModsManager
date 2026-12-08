@@ -2,14 +2,14 @@ import io
 import json
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 from PyQt6.QtTest import QSignalSpy
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
 
 from services.update_service import UpdateInfo, UpdateService
 from ui.dialogs.about_dialog import AboutDialog
-from ui.dialogs.update_dialog import UpdateCheckDialog
+from ui.dialogs.update_dialog import ChangelogDialog, UpdateCheckDialog
 from ui.i18n import tr
 from utils.app_info import get_app_info
 from yh_mods_manager_sdk import Platform
@@ -50,6 +50,39 @@ class UpdateTaskTests(unittest.TestCase):
                 request = open_url.call_args.args[0]
                 self.assertEqual(request.full_url,
                                  "https://raw.githubusercontent.com/IdealNightOcean/YHModsManager/main/version.json")
+
+    def test_update_check_uses_the_pages_mirror_when_raw_github_fails(self):
+        app_info = dict(get_app_info(), current_version="2.0.0")
+        manifest = {
+            "channel": "stable", "latest_version": "v2.1.0",
+            "platforms": {"windows": {
+                "download_url": "https://example.com/update.zip", "file_name": "update.zip",
+                "sha256": "a" * 64, "file_size": 12,
+            }},
+        }
+        service = UpdateService(app_info=app_info)
+        with (patch.object(Platform, "current", return_value=Platform.WINDOWS),
+              patch("urllib.request.urlopen", side_effect=[OSError("raw unavailable"),
+                                                           io.BytesIO(json.dumps(manifest).encode())]) as open_url):
+            available, info = service.check_for_updates(raise_on_error=True)
+        self.assertTrue(available)
+        self.assertEqual(info.version, "2.1.0")
+        self.assertEqual([call.args[0].full_url for call in open_url.call_args_list],
+                         [app_info["version_check_url"], app_info["version_check_fallback_url"]])
+
+    def test_offline_changelog_displays_bundled_entries_without_faking_an_update(self):
+        service = UpdateService()
+        manifest = '{"changelog": [{"version": "2.1.0", "date": "2026-12-07", "changes": ["Published"]}]}'
+        with (patch("ui.dialogs.update_dialog.get_update_service", return_value=service),
+              patch("services.update_service.open", mock_open(read_data=manifest)),
+              patch("urllib.request.urlopen", side_effect=OSError("offline")) as open_url):
+            dialog = ChangelogDialog()
+            self.addCleanup(dialog.close)
+            self.assertIn("v2.1.0", [label.text() for label in dialog.findChildren(QLabel)])
+            open_url.assert_not_called()
+            with self.assertRaisesRegex(OSError, "offline"):
+                service.check_for_updates(force=True, raise_on_error=True)
+            self.assertEqual(open_url.call_count, 2)
 
     def test_release_candidate_uses_its_base_version_to_compare_stable_releases(self):
         self.assertGreater(UpdateService._compare_versions("2.0.0", "2.0.0-rc.1"), 0)

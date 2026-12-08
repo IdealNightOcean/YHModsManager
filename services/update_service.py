@@ -18,12 +18,13 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from http.client import HTTPException
 from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 from typing import Callable, List, Optional, Tuple
 
 from utils.app_info import get_app_info
-from utils.file_utils import FileUtils, get_app_data_dir
+from utils.file_utils import FileUtils, get_app_data_dir, get_resource_path
 from yh_mods_manager_sdk.enum_types import Platform
 
 logger = logging.getLogger(__name__)
@@ -115,35 +116,45 @@ class UpdateService:
             if time.monotonic() - cache_time < self._cache_duration:
                 return cached_data
 
-        check_url = self.get_version_check_url()
-        if not check_url:
-            return None
-        try:
-            if not _valid_update_url(check_url):
-                raise ValueError("Invalid update manifest URL")
-            req = urllib.request.Request(check_url)
-            req.add_header("User-Agent", "YHModsManager-Version-Checker")
-            req.add_header("Cache-Control", "no-cache")
+        primary_url = self.get_version_check_url()
+        fallback_url = self._app_info.get("version_check_fallback_url")
+        urls = (primary_url,) if fallback_url == primary_url else (primary_url, fallback_url)
+        last_error = None
+        for url in urls:
+            if not url:
+                continue
+            try:
+                data = self._read_remote_manifest(url)
+            except (OSError, ValueError, HTTPException) as error:
+                last_error = error
+            else:
+                self._remote_data_cache = (time.monotonic(), data)
+                return data
 
-            with urllib.request.urlopen(req, timeout=10) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("Update manifest must be a JSON object")
-            if data.get("channel") != "stable":
-                raise ValueError("Expected the stable update manifest")
-
-            self._remote_data_cache = (time.monotonic(), data)
-            return data
-
-        except Exception as e:
+        if last_error is not None:
             if raise_on_error:
-                raise
-            logger.error(f"Failed to fetch remote version info: {e}")
-            return None
+                raise last_error
+            logger.warning("Failed to fetch remote version info: %s", last_error)
+        return None
 
-    def get_changelog_entries(self, limit: int = 5) -> List[ChangelogEntry]:
-        remote_data = self._fetch_remote_version_info()
-        changelog = remote_data.get("changelog") if remote_data else None
+    @staticmethod
+    def _read_remote_manifest(url: str) -> dict:
+        if not _valid_update_url(url):
+            raise ValueError("Invalid update manifest URL")
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "YHModsManager-Version-Checker", "Cache-Control": "no-cache",
+        })
+        with urllib.request.urlopen(req, timeout=6) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, dict) or data.get("channel") != "stable":
+            raise ValueError("Expected the stable update manifest")
+        if not isinstance(data.get("latest_version"), str) or not data["latest_version"].strip():
+            raise ValueError("The update manifest has no release version")
+        return data
+
+    @staticmethod
+    def _changelog_entries(data: Optional[dict]) -> List[ChangelogEntry]:
+        changelog = data.get("changelog") if isinstance(data, dict) else None
         if not isinstance(changelog, list):
             return []
         entries = []
@@ -153,6 +164,19 @@ class UpdateService:
             version, date, changes = item.get("version", ""), item.get("date", ""), item.get("changes", [])
             if isinstance(version, str) and isinstance(date, str) and isinstance(changes, list):
                 entries.append(ChangelogEntry(version, date, [change for change in changes if isinstance(change, str)]))
+        return entries
+
+    def get_changelog_entries(self, limit: int = 5, *, refresh: bool = True) -> List[ChangelogEntry]:
+        data = self._fetch_remote_version_info() if refresh else None
+        if data is None and self._remote_data_cache:
+            data = self._remote_data_cache[1]
+        entries = self._changelog_entries(data)
+        if not entries:
+            try:
+                with open(get_resource_path("version.json"), encoding="utf-8") as source:
+                    entries = self._changelog_entries(json.load(source))
+            except (OSError, ValueError) as error:
+                logger.warning("Failed to read bundled changelog: %s", error)
         return entries[:limit]
 
     def check_for_updates(self, force: bool = False, *, raise_on_error: bool = False) -> Tuple[bool, Optional[UpdateInfo]]:
@@ -187,7 +211,7 @@ class UpdateService:
                         raise ValueError("Update manifest has invalid download information")
 
                 return True, UpdateInfo(
-                    version=latest_version,
+                    version=re.sub(r"^[vV]", "", latest_version.strip()),
                     release_date=data.get("release_date", ""),
                     release_notes=data.get("release_notes", ""),
                     download_url=download_url,

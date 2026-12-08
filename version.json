@@ -1,10 +1,18 @@
 {
   "channel": "stable",
-  "latest_version": "2.1.0",
-  "release_date": "2026-12-07",
-  "release_notes": "统一更新检查与更新日志的来源，修复 GitHub Pages 产物发布，并改进候选版与正式版的版本比较。请前往发布页获取 Windows x64 便携包。",
-  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.1.0",
+  "latest_version": "v2.1.1",
+  "release_date": "2026-12-08",
+  "release_notes": "修复检查更新报错和更新日志空白。更新请求支持 GitHub Pages 备用地址，日志可离线查看。",
+  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.1.1",
   "changelog": [
+    {
+      "version": "2.1.1",
+      "date": "2026-12-08",
+      "changes": [
+        "检查更新支持 GitHub Pages 备用地址。",
+        "更新日志可离线查看，打开时无需等待网络请求。"
+      ]
+    },
     {
       "version": "2.1.0",
       "date": "2026-12-07",
@@ -54,10 +62,10 @@
   ],
   "platforms": {
     "windows": {
-      "download_url": "",
-      "file_size": 0,
-      "file_name": "",
-      "sha256": ""
+      "download_url": "https://github.com/IdealNightOcean/YHModsManager/releases/download/v2.1.1/YHModsManager-v2.1.1-Windows-x64.zip",
+      "file_size": 42690188,
+      "file_name": "YHModsManager-v2.1.1-Windows-x64.zip",
+      "sha256": "c637056259a1cfdce8da675f2106f26ac663553c2f360a50bfc478364c496d65"
     },
     "linux": {
       "download_url": "",

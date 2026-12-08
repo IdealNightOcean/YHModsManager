@@ -15,6 +15,7 @@ _DEFAULTS = {
     "tool_name": "Mods Manager",
     "current_version": "1.0.0",
     "version_check_url": "https://raw.githubusercontent.com/IdealNightOcean/YHModsManager/main/version.json",
+    "version_check_fallback_url": "https://idealnightocean.github.io/YHModsManager/version.json",
     "update_check_cache_seconds": 600,
     "github_repo": "IdealNightOcean/YHModsManager",
     "license": "AGPL v3",
