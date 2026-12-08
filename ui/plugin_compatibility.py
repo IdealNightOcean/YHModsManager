@@ -43,3 +43,13 @@ def show_installation_failure(parent, failure: InstallationFailure) -> None:
     dialog.setTextFormat(Qt.TextFormat.PlainText)
     dialog.setText(f"{message}\n\n{reason}\n\n{state}")
     dialog.exec()
+
+
+def show_plugin_removal_failure(parent, name: str, reason: str, *, retry: bool = False) -> None:
+    dialog = QMessageBox(QMessageBox.Icon.Critical, tr("plugin_remove"), "", parent=parent)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    message = tr("plugin_remove_error").format(name=name)
+    if retry:
+        message = f"{message}\n{tr('plugin_remove_retry')}"
+    dialog.setText(f"{message}\n\n{reason}")
+    dialog.exec()

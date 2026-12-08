@@ -1,9 +1,11 @@
-"""On-disk state for an installation that is verified on the next launch."""
+"""On-disk state for plugin installation and removal."""
 
+import json
 import os
 import re
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -43,11 +45,13 @@ def copy_atomically(source: Path, destination: Path, *, validate: Callable[[Path
 class PluginInstallation:
     PENDING_SUFFIX = ".pending"
     TRIAL_SUFFIX = ".installing"
+    REMOVAL_SUFFIX = ".removing"
 
     def __init__(self, destination: Path):
         self.destination = destination
         self.pending = destination.with_name(destination.name + self.PENDING_SUFFIX)
         self.trial = destination.with_name(destination.name + self.TRIAL_SUFFIX)
+        self.removal = destination.with_name(destination.name + self.REMOVAL_SUFFIX)
         self.previous = self.trial / "previous.vpkg"
         self.ready = self.trial / "ready"
         self.config_backups = self.trial / "configs"
@@ -60,9 +64,38 @@ class PluginInstallation:
         return self.pending.exists() or self.trial.exists()
 
     @property
+    def removal_pending(self) -> bool:
+        return os.path.lexists(self.removal)
+
+    @property
     def installed_package(self) -> Path:
         """Return the last committed package while a trial is in progress."""
         return self.previous if self.ready.exists() else self.destination
+
+    @contextmanager
+    def removal_lock(self):
+        FileUtils.require_local_paths(self.destination.parent, (self.destination, self.pending, self.trial, self.removal))
+        if not self.lock.tryLock(0):
+            raise OSError(f"Plugin package is busy: {self.destination.name}")
+        try:
+            if self.trial.exists():
+                raise OSError(f"Plugin installation is awaiting recovery: {self.destination.name}")
+            yield
+        finally:
+            self.lock.unlock()
+
+    def queue_removal(self, plugin_id: str, config_id: str | None) -> None:
+        request = {"plugin_id": plugin_id, "config_id": config_id}
+        FileUtils.write_bytes_atomically(self.removal, (json.dumps(request).encode("utf-8"),))
+
+    def read_removal(self) -> tuple[str, str | None]:
+        request = json.loads(self.removal.read_text(encoding="utf-8"))
+        if not isinstance(request, dict) or "config_id" not in request:
+            raise ValueError("Invalid plugin removal request")
+        plugin_id, config_id = request.get("plugin_id"), request["config_id"]
+        if not isinstance(plugin_id, str) or (config_id is not None and not isinstance(config_id, str)):
+            raise ValueError("Invalid plugin removal request")
+        return plugin_id, config_id
 
     def begin(self) -> None:
         FileUtils.require_local_paths(self.destination.parent, (self.destination, self.pending, self.trial))
@@ -73,7 +106,7 @@ class PluginInstallation:
         self.pending.replace(self.destination)
 
     def back_up_config(self, config_dir: str, plugin_id: str) -> None:
-        path = self._config_path(config_dir, plugin_id)
+        path = self.config_path(config_dir, plugin_id)
         if path is None:
             return
         backup = self.config_backups / plugin_id
@@ -97,7 +130,7 @@ class PluginInstallation:
         temporary.replace(path)
 
     @staticmethod
-    def _config_path(config_dir: str, plugin_id: str) -> Path | None:
+    def config_path(config_dir: str, plugin_id: str) -> Path | None:
         if isinstance(plugin_id, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", plugin_id):
             return Path(config_dir) / "plugins" / (plugin_id + ".json")
         return None
@@ -126,7 +159,7 @@ class PluginInstallation:
         for backup in self.config_backups.iterdir():
             if not (backup / "ready").exists():
                 continue
-            path = self._config_path(config_dir, backup.name)
+            path = self.config_path(config_dir, backup.name)
             if path is None:
                 raise ValueError("Invalid plugin configuration backup")
             original = backup / "previous.json"

@@ -4,6 +4,7 @@
 """
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl
@@ -57,7 +58,7 @@ class ChangelogDialog(QDialog):
         entries = self._update_service.get_changelog_entries(self._limit, refresh=False)
         if not entries:
             release_btn = QPushButton(tr("update_release_page"))
-            release_url = f"https://github.com/{self._update_service.get_github_repo()}/releases"
+            release_url = self._update_service.get_release_url()
             release_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(release_url)))
             content_layout.addWidget(release_btn)
 
@@ -117,7 +118,9 @@ class _UpdateDownloadWorker(BackgroundTaskWorker):
 
     def __init__(self, service: UpdateService, update_info: UpdateInfo, parent=None):
         super().__init__(
-            lambda: service.download_update(update_info, self.progress.emit, cancelled=self.is_cancelled),
+            lambda: service.download_update(
+                update_info, self.progress.emit, cancelled=self.is_cancelled, raise_on_error=True,
+            ),
             parent,
         )
 
@@ -152,6 +155,7 @@ class UpdateCheckDialog(QDialog):
         self._status_label = QLabel(tr("update_checking"))
         self._status_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_STATUS.value)
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_label.setWordWrap(True)
         refresh_widget_style(self._status_label)
         self._layout.addWidget(self._status_label)
 
@@ -167,6 +171,12 @@ class UpdateCheckDialog(QDialog):
 
         self._button_layout = QHBoxLayout()
         self._button_layout.addStretch()
+
+        self._release_url = ""
+        self._release_btn = QPushButton(tr("update_release_page"))
+        self._release_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._release_url)))
+        self._release_btn.setVisible(False)
+        self._button_layout.addWidget(self._release_btn)
 
         self._action_btn = QPushButton(tr("ok"))
         self._action_btn.clicked.connect(self.accept)
@@ -202,21 +212,22 @@ class UpdateCheckDialog(QDialog):
         self._progress_bar.setVisible(False)
         self._action_btn.setEnabled(True)
         self._cancel_btn.setVisible(False)
+        self._show_release_page(self._update_service.get_release_url())
         self._status_label.setText(f"{tr('update_check_failed')}: {error}")
+
+    def _show_release_page(self, url: str):
+        self._release_url = url
+        self._release_btn.setVisible(bool(url))
 
     def _show_update_available(self, update_info: UpdateInfo):
         status = "update_breaking_available" if update_info.breaking_change else "update_available"
         self._status_label.setText(tr(status).format(version=update_info.version))
-        self._status_label.setWordWrap(True)
-        self._info_widget.setVisible(True)
+        self._show_release_page(update_info.release_url)
+        self._info_widget.setVisible(update_info.breaking_change or update_info.can_download)
 
         if update_info.breaking_change:
             self._info_layout.addWidget(_breaking_update_notice())
-        if update_info.requires_manual_installation:
-            self._cancel_btn.setText(tr("update_release_page"))
-            self._cancel_btn.clicked.disconnect()
-            self._cancel_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(update_info.release_url)))
-            self._cancel_btn.setVisible(bool(update_info.release_url))
+        if not update_info.can_download:
             return
 
         self._status_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.DIALOG_STATUS_SUCCESS.value)
@@ -230,11 +241,12 @@ class UpdateCheckDialog(QDialog):
         refresh_widget_style(version_label)
         self._info_layout.addWidget(version_label)
 
-        size_mb = update_info.file_size / (1024 * 1024)
-        size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
-        size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
-        refresh_widget_style(size_label)
-        self._info_layout.addWidget(size_label)
+        if update_info.file_size:
+            size_mb = update_info.file_size / (1024 * 1024)
+            size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
+            size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
+            refresh_widget_style(size_label)
+            self._info_layout.addWidget(size_label)
 
         self._action_btn.setText(tr("update_download"))
         self._action_btn.clicked.disconnect()
@@ -244,7 +256,7 @@ class UpdateCheckDialog(QDialog):
 
     def _start_download(self):
         if (self._worker is not None or self._updating or not self._update_info
-                or self._update_info.requires_manual_installation):
+                or not self._update_info.can_download):
             return
 
         self._status_label.setText(tr("update_downloading"))
@@ -275,11 +287,14 @@ class UpdateCheckDialog(QDialog):
         self._status_label.setText(tr("update_download_complete"))
         self._progress_bar.setVisible(False)
         self._action_btn.setEnabled(True)
-        self._action_btn.setText(tr("update_install"))
         self._action_btn.clicked.disconnect()
-        self._action_btn.clicked.connect(self._install_update)
-        self._cancel_btn.setEnabled(True)
-        self._cancel_btn.setText(tr("cancel"))
+        if self._update_info.requires_manual_installation:
+            self._action_btn.setText(tr("open_folder"))
+            folder_url = QUrl.fromLocalFile(str(Path(download_path).parent))
+            self._action_btn.clicked.connect(lambda: QDesktopServices.openUrl(folder_url))
+        else:
+            self._action_btn.setText(tr("update_install"))
+            self._action_btn.clicked.connect(self._install_update)
 
     def _on_download_error(self, error: str):
         self._status_label.setText(f"{tr('update_download_failed')}: {error}")
@@ -289,7 +304,7 @@ class UpdateCheckDialog(QDialog):
 
     def _install_update(self):
         if (self._worker is not None or self._updating or not self._download_path
-                or not self._update_info or self._update_info.breaking_change):
+                or not self._update_info or self._update_info.requires_manual_installation):
             return
 
         reply = QMessageBox.question(
@@ -309,10 +324,7 @@ class UpdateCheckDialog(QDialog):
         self._action_btn.setEnabled(False)
         self._cancel_btn.setEnabled(False)
         download_path = self._download_path
-        sha256 = self._update_info.sha256 if self._update_info else ""
-        worker = BackgroundTaskWorker(
-            lambda: self._update_service.install_update(download_path, sha256), self
-        )
+        worker = BackgroundTaskWorker(lambda: self._update_service.install_update(download_path), self)
         self._start_task(worker, self._on_install_finished, self._finish_update_with_error)
 
     def _on_install_finished(self, result: tuple[bool, str] | None):
@@ -460,11 +472,12 @@ class UpdateNotificationDialog(QDialog):
             refresh_widget_style(version_label)
             layout.addWidget(version_label)
 
-            size_mb = self._update_info.file_size / (1024 * 1024)
-            size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
-            size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
-            refresh_widget_style(size_label)
-            layout.addWidget(size_label)
+            if self._update_info.file_size:
+                size_mb = self._update_info.file_size / (1024 * 1024)
+                size_label = QLabel(f"{tr('update_file_size')}: {size_mb:.2f} MB")
+                size_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.UPDATE_INFO.value)
+                refresh_widget_style(size_label)
+                layout.addWidget(size_label)
 
         self._disable_checkbox = QCheckBox(tr("update_disable_check"))
         layout.addWidget(self._disable_checkbox)
@@ -480,12 +493,12 @@ class UpdateNotificationDialog(QDialog):
 
         btn_layout.addStretch()
 
-        if not self._update_info.requires_manual_installation:
+        if self._update_info.can_download:
             update_btn = QPushButton(tr("update_now"))
             update_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.PRIMARY.value)
             update_btn.clicked.connect(self.accept)
             btn_layout.addWidget(update_btn)
-        elif self._update_info.release_url:
+        if self._update_info.release_url:
             release_btn = QPushButton(tr("update_release_page"))
             release_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._update_info.release_url)))
             btn_layout.addWidget(release_btn)

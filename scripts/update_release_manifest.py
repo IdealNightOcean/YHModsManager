@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import json
 import ntpath
 import os
@@ -26,16 +25,12 @@ def _artifact_name(url: str) -> str:
 def _update_artifact(platform_info: dict, artifact: Path) -> None:
     if _artifact_name(platform_info["download_url"]) != artifact.name:
         raise ValueError("Artifact name must match the HTTPS download URL")
-    with artifact.open("rb") as source:
-        with zipfile.ZipFile(source) as archive:
-            invalid_member = archive.testzip()
-            if invalid_member is not None:
-                raise ValueError(f"Invalid ZIP member: {invalid_member}")
-        source.seek(0)
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    with artifact.open("rb") as source, zipfile.ZipFile(source) as archive:
+        if not archive.infolist():
+            raise zipfile.BadZipFile("The release ZIP is empty")
         size = os.fstat(source.fileno()).st_size
 
-    platform_info.update(file_name=artifact.name, file_size=size, sha256=digest)
+    platform_info.update(file_name=artifact.name, file_size=size)
 
 
 def write_manifest(path: Path, manifest: dict) -> None:
@@ -55,6 +50,8 @@ def _read_release_manifest(manifest_path: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("channel") != "stable":
         raise ValueError("The release manifest must use the stable channel")
+    for platform_info in manifest["platforms"].values():
+        platform_info.pop("sha256", None)
     return manifest
 
 
@@ -84,7 +81,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fill update metadata from the release ZIP")
     parser.add_argument("platform", nargs="?", choices=PLATFORMS)
     parser.add_argument("artifact", nargs="?", type=Path)
-    parser.add_argument("--from-release", action="store_true", help="Download and verify published ZIP assets")
+    parser.add_argument("--from-release", action="store_true", help="Read filename and size from published ZIP assets")
     parser.add_argument("--manifest", type=Path, default=ROOT / "version.json")
     args = parser.parse_args()
     try:

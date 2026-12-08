@@ -70,6 +70,10 @@ class PluginInfo:
     installing: bool = False
 
     @property
+    def package_destination(self) -> Path:
+        return Path(self.plugin_path.removesuffix(PluginInstallation.PENDING_SUFFIX))
+
+    @property
     def display_name(self) -> str:
         if self.plugin_type == PluginType.GAME and self.config.game_info:
             return str(self.config.game_info.default_name or self.plugin_id)
@@ -119,6 +123,7 @@ class PluginLoader:
         self._disabled_feature_plugins: frozenset[str] = frozenset()
         self._detected_game_versions: dict[str, str] = {}
         self._installation_failures: list[InstallationFailure] = []
+        self._removal_failures: list[tuple[str, str]] = []
         self._config_manager = None
         self.diagnostics: PluginDiagnostics | None = None
         self._app_info = get_app_info()
@@ -169,10 +174,11 @@ class PluginLoader:
             self.mark_stage(info.plugin_type, info.plugin_path, "scan", status, message)
 
     def load_all_plugins(self) -> List[str]:
-        """Load installed packages and apply pending game plugin installations."""
+        """Apply pending removals and load installed and newly staged plugins."""
+        self._apply_removals()
         loaded = []
         for plugin_type in (PluginType.GAME, PluginType.FEATURE):
-            for installation in self._installations(plugin_type, include_skipped=False):
+            for installation in self._installations(plugin_type, for_loading=True):
                 if plugin_type == PluginType.FEATURE and installation.has_changes:
                     continue
                 if self._load_package_with_diagnostics(installation, plugin_type, self._config_directory()):
@@ -216,7 +222,7 @@ class PluginLoader:
         return self._game_plugins_dir if plugin_type == PluginType.GAME else self._feature_plugins_dir
 
     def _installations(
-        self, plugin_type: PluginType, *, include_skipped: bool = True,
+        self, plugin_type: PluginType, *, for_loading: bool = False,
     ) -> Iterator[PluginInstallation]:
         directory = self._plugin_dir(plugin_type)
         if not os.path.isdir(directory):
@@ -227,11 +233,13 @@ class PluginLoader:
             if name.lower().endswith(PLUGIN_EXTENSION):
                 names.add(name)
         skipped = (self._config_manager.get_skipped_plugin_packages()
-                   if not include_skipped and self._config_manager is not None else ())
+                   if for_loading and self._config_manager is not None else ())
         for name in sorted(names):
             path = Path(directory, name)
-            if self.package_key(plugin_type, path) not in skipped:
-                yield PluginInstallation(path)
+            installation = PluginInstallation(path)
+            if for_loading and (self.package_key(plugin_type, path) in skipped or installation.removal_pending):
+                continue
+            yield installation
 
     def get_package_inventory(
         self, *, include_pending: bool = True,
@@ -301,15 +309,17 @@ class PluginLoader:
         installed = self.get_installed_plugins(info.plugin_type).get(key)
         pending = self.get_pending_plugins(info.plugin_type).get(key)
         if installed is not None:
-            destination = Path(installed.plugin_path)
+            destination = installed.package_destination
         elif pending is not None:
-            destination = Path(pending.plugin_path.removesuffix(PluginInstallation.PENDING_SUFFIX))
+            destination = pending.package_destination
         else:
             destination = directory / (info.plugin_id + PLUGIN_EXTENSION)
         installation = PluginInstallation(destination)
         if not installation.lock.tryLock(0):
             raise OSError(f"Plugin installation is busy: {destination.name}")
         try:
+            if installation.removal_pending:
+                raise OSError(f"Plugin is scheduled for removal: {destination.name}")
             if installation.trial.exists():
                 raise OSError(f"Plugin installation is awaiting recovery: {destination.name}")
             if destination.exists():
@@ -329,6 +339,114 @@ class PluginLoader:
             return copy_atomically(Path(path), installation.pending, validate=validate)
         finally:
             installation.lock.unlock()
+
+    def is_plugin_removal_pending(self, info: PluginInfo) -> bool:
+        return PluginInstallation(info.package_destination).removal_pending
+
+    def get_plugin_config_id(self, info: PluginInfo) -> str | None:
+        loaded = self._plugins.get(info.plugin_id)
+        if loaded is not None and Path(loaded.plugin_path) == Path(info.plugin_path):
+            if (feature := loaded.feature_plugin) is not None:
+                return feature.PLUGIN_ID or None
+            if (adapter := loaded.game_adapter) is not None and isinstance(game_info := adapter.get_game_info(), GameInfo):
+                return game_info.game_id or None
+        if info.plugin_type == PluginType.GAME:
+            game_info = info.config.game_info
+            return (game_info.game_id or None) if game_info is not None else None
+        return info.plugin_id
+
+    def _removal_config_path(self, plugin_type: PluginType, config_id: str) -> Path:
+        if plugin_type == PluginType.GAME:
+            config = self._config_manager
+            if config is None:
+                raise OSError("Game configuration directory is unavailable")
+            return config.get_game_data_directory(config_id)
+        config_dir = self._config_directory()
+        path = PluginInstallation.config_path(config_dir, config_id)
+        if path is None:
+            raise ValueError("Invalid plugin configuration ID")
+        FileUtils.require_local_paths(config_dir, (path,))
+        return path
+
+    def _check_shared_config(self, plugin_type: PluginType, destination: Path, config_id: str) -> None:
+        for other in self._installations(plugin_type):
+            if other.destination == destination:
+                continue
+            for package in (other.installed_package, other.pending):
+                if (info := self._try_inspect_package(package, plugin_type)) is not None:
+                    other_id = self.get_plugin_config_id(info)
+                    if isinstance(other_id, str) and other_id.casefold() == config_id.casefold():
+                        raise ValueError(f"Plugin configuration is shared with {info.display_name}")
+
+    def stage_plugin_removal(self, info: PluginInfo, *, delete_config: bool) -> None:
+        """Schedule removal before plugins are loaded on the next launch."""
+        installation = PluginInstallation(info.package_destination)
+        destination = installation.destination
+        directory = Path(self._plugin_dir(info.plugin_type))
+        if destination.parent != directory or destination.suffix.lower() != PLUGIN_EXTENSION:
+            raise ValueError(f"Invalid plugin package path: {destination}")
+        with installation.removal_lock():
+            if installation.removal_pending:
+                return
+            package = Path(info.plugin_path)
+            if self._inspect_package(str(package), info.plugin_type).plugin_id != info.plugin_id:
+                raise ValueError(f"Plugin package changed: {package.name}")
+            config_id = self.get_plugin_config_id(info) if delete_config else None
+            if config_id is not None:
+                self._removal_config_path(info.plugin_type, config_id)
+                self._check_shared_config(info.plugin_type, destination, config_id)
+            installation.queue_removal(info.plugin_id, config_id)
+
+    def _apply_removals(self) -> None:
+        suffix = PluginInstallation.REMOVAL_SUFFIX
+        for plugin_type in (PluginType.GAME, PluginType.FEATURE):
+            directory = self._plugin_dir(plugin_type)
+            if not directory:
+                continue
+            for marker in sorted(Path(directory).glob(f"*{suffix}")):
+                destination = marker.with_name(marker.name.removesuffix(suffix))
+                if destination.suffix.lower() != PLUGIN_EXTENSION:
+                    continue
+                try:
+                    self._apply_removal(PluginInstallation(destination), plugin_type)
+                except (OSError, ValueError, RuntimeError) as error:
+                    logger.exception("Failed to remove plugin package %s", destination)
+                    self._removal_failures.append((destination.name, str(error)))
+
+    def _apply_removal(self, installation: PluginInstallation, plugin_type: PluginType) -> None:
+        destination = installation.destination
+        with installation.removal_lock():
+            if any(Path(info.plugin_path) == destination for info in self._plugins.values()):
+                raise OSError(f"Plugin package is in use: {destination.name}")
+            plugin_id, config_id = installation.read_removal()
+            paths = [path for path in (installation.pending, destination) if path.exists()]
+            for package in paths:
+                if not package.is_file():
+                    raise OSError(f"Expected a plugin package file: {package.name}")
+                info = self._try_inspect_package(package, plugin_type)
+                if info is not None and info.plugin_id.casefold() != plugin_id.casefold():
+                    raise ValueError(f"Plugin package changed: {package.name}")
+            if config_id is not None and (config := self._removal_config_path(plugin_type, config_id)).exists():
+                self._check_shared_config(plugin_type, destination, config_id)
+                if plugin_type == PluginType.GAME and (not config.is_dir() or FileUtils.contains_links(config)):
+                    raise OSError(f"Invalid or redirected game data directory: {config}")
+                if plugin_type == PluginType.FEATURE and not config.is_file():
+                    raise OSError(f"Expected a plugin configuration file: {config}")
+                paths.insert(0, config)
+            for path in paths:
+                if not FileUtils.move_to_trash(str(path)):
+                    raise OSError(f"Could not move to the recycle bin: {path}")
+            if self._config_manager is not None:
+                skipped = self._config_manager.get_skipped_plugin_packages()
+                key = self.package_key(plugin_type, destination)
+                if key in skipped and not self._config_manager.set_skipped_plugin_packages(skipped - {key}):
+                    raise OSError(f"Could not update recovery settings for {destination.name}")
+            installation.removal.unlink()
+
+    def take_removal_failures(self) -> list[tuple[str, str]]:
+        failures = self._removal_failures.copy()
+        self._removal_failures.clear()
+        return failures
 
     @staticmethod
     def _validate_install_archive(path: Path, plugin_type: PluginType) -> None:
@@ -659,7 +777,7 @@ class PluginLoader:
         if not config_dir:
             config_dir = self._config_directory()
 
-        for installation in self._installations(PluginType.FEATURE, include_skipped=False):
+        for installation in self._installations(PluginType.FEATURE, for_loading=True):
             if installation.has_changes:
                 self._load_package_with_diagnostics(installation, PluginType.FEATURE, config_dir, manager_collection)
 
@@ -693,7 +811,7 @@ class PluginLoader:
 
             loaded_config = feature.load_config(config_dir)
             if info.installing and not loaded_config:
-                config_path = PluginInstallation._config_path(config_dir, feature.PLUGIN_ID)
+                config_path = PluginInstallation.config_path(config_dir, feature.PLUGIN_ID)
                 if config_path is not None and config_path.exists():
                     raise RuntimeError(f"Could not load plugin configuration: {config_path.name}")
             for key, value in feature.get_default_config().items():

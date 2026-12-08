@@ -5,10 +5,7 @@
 
 
 import json
-import hashlib
-import hmac
 import logging
-import ntpath
 import os
 import re
 import shutil
@@ -20,7 +17,7 @@ import zipfile
 from dataclasses import dataclass
 from http.client import HTTPException
 from itertools import zip_longest
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, List, Optional, Tuple
 
 from utils.app_info import get_app_info
@@ -48,7 +45,6 @@ class UpdateInfo:
     download_url: str
     file_size: int
     file_name: str
-    sha256: str = ""
     breaking_change: bool = False
     release_url: str = ""
     manual_install_only: bool = False
@@ -56,6 +52,10 @@ class UpdateInfo:
     @property
     def requires_manual_installation(self) -> bool:
         return self.breaking_change or self.manual_install_only
+
+    @property
+    def can_download(self) -> bool:
+        return bool(self.download_url) and not self.breaking_change
 
 
 @dataclass
@@ -71,23 +71,10 @@ class UpdateService:
     _STAGED_SUFFIX = ".exe.part"
 
     @staticmethod
-    def _valid_sha256(value: str) -> bool:
-        return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
-
-    @staticmethod
     def _valid_download_name(value: str) -> bool:
-        return (isinstance(value, str) and bool(value) and value not in (".", "..")
-                and ntpath.basename(value) == value and "/" not in value and "\\" not in value)
-
-    @staticmethod
-    def _file_matches_sha256(path: str, expected: str) -> bool:
-        if not UpdateService._valid_sha256(expected):
-            return False
-        digest = hashlib.sha256()
-        with open(path, "rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return hmac.compare_digest(digest.hexdigest(), expected.lower())
+        return (isinstance(value, str)
+                and re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]+\.zip', value, re.IGNORECASE) is not None
+                and not PureWindowsPath(value).is_reserved())
 
     def __init__(self, *, app_info=None, cache_duration: int | None = None):
         self._app_info = app_info if app_info is not None else get_app_info()
@@ -103,6 +90,10 @@ class UpdateService:
 
     def get_github_repo(self) -> str:
         return self._app_info["github_repo"]
+
+    def get_release_url(self) -> str:
+        repo = self._app_info.get("github_repo")
+        return f"https://github.com/{repo}/releases" if repo else ""
 
     def get_license(self) -> str:
         return self._app_info["license"]
@@ -197,18 +188,12 @@ class UpdateService:
                     platform_info = {}
 
                 download_url = platform_info.get("download_url", "")
-                checksum = platform_info.get("sha256", "")
                 filename = platform_info.get("file_name", "")
                 file_size = platform_info.get("file_size", 0)
-                if not breaking_change:
-                    if not download_url:
-                        logger.warning("No download available for platform: %s", platform.value)
-                        return False, None
-                    if (not self._valid_sha256(checksum)
-                            or not self._valid_download_name(filename)
-                            or not _valid_update_url(download_url)
-                            or type(file_size) is not int or file_size < 0):
-                        raise ValueError("Update manifest has invalid download information")
+                if not _valid_update_url(download_url) or not self._valid_download_name(filename):
+                    download_url, filename, file_size = "", "", 0
+                elif type(file_size) is not int or file_size < 0:
+                    file_size = 0
 
                 return True, UpdateInfo(
                     version=re.sub(r"^[vV]", "", latest_version.strip()),
@@ -217,10 +202,9 @@ class UpdateService:
                     download_url=download_url,
                     file_size=file_size,
                     file_name=filename,
-                    sha256=checksum,
                     breaking_change=breaking_change,
-                    release_url=f"https://github.com/{self.get_github_repo()}/releases",
-                    manual_install_only=not (platform.is_windows() and self._get_current_exe_path()),
+                    release_url=self.get_release_url(),
+                    manual_install_only=not (download_url and platform.is_windows() and self._get_current_exe_path()),
                 )
 
             return False, None
@@ -273,24 +257,17 @@ class UpdateService:
             progress_callback: Callable[[int, int], None] = None,
             *,
             cancelled: Callable[[], bool] | None = None,
+            raise_on_error: bool = False,
     ) -> Optional[str]:
         if cancelled and cancelled():
             return None
-        if update_info.requires_manual_installation:
-            logger.info("This update requires manual installation")
-            return None
-        if (not UpdateService._valid_sha256(update_info.sha256)
-                or not UpdateService._valid_download_name(update_info.file_name)
-                or not _valid_update_url(update_info.download_url)):
-            logger.error("Invalid update metadata")
-            return None
-
-        app_dir = get_app_data_dir()
-        update_temp_dir = os.path.join(app_dir, UpdateService._DOWNLOAD_DIR)
-        download_path = os.path.join(update_temp_dir, update_info.file_name)
         partial_path = None
-
         try:
+            if (not update_info.can_download or not _valid_update_url(update_info.download_url)
+                    or not UpdateService._valid_download_name(update_info.file_name)):
+                raise ValueError("No valid update download is available")
+            update_temp_dir = os.path.join(get_app_data_dir(), UpdateService._DOWNLOAD_DIR)
+            download_path = os.path.join(update_temp_dir, update_info.file_name)
             if not FileUtils.is_unredirected(Path(update_temp_dir)):
                 raise OSError("Update cache directory is redirected")
             os.makedirs(update_temp_dir, exist_ok=True)
@@ -300,34 +277,39 @@ class UpdateService:
             with urllib.request.urlopen(req, timeout=60) as response:
                 if not _valid_update_url(response.geturl()):
                     raise ValueError("Update download redirected outside HTTPS")
-                total_size = int(response.headers.get("Content-Length", update_info.file_size))
+                content_length = response.headers.get("Content-Length")
+                total_size = int(content_length) if content_length is not None else update_info.file_size
                 downloaded = 0
-                chunk_size = 8192
-                digest = hashlib.sha256()
 
                 with tempfile.NamedTemporaryFile(mode="wb", dir=update_temp_dir, prefix="download_",
                                                  suffix=".part", delete=False) as f:
                     partial_path = f.name
                     while not (cancelled and cancelled()):
-                        chunk = response.read(chunk_size)
+                        chunk = response.read(64 * 1024)
                         if not chunk or (cancelled and cancelled()):
                             break
                         f.write(chunk)
-                        digest.update(chunk)
                         downloaded += len(chunk)
                         if progress_callback:
                             progress_callback(downloaded, total_size)
 
             if cancelled and cancelled():
                 return None
-            if not hmac.compare_digest(digest.hexdigest(), update_info.sha256.lower()):
-                raise ValueError("Update SHA-256 mismatch")
+            if content_length is not None and downloaded != total_size:
+                raise OSError(f"Incomplete update download ({downloaded}/{total_size} bytes)")
+            with zipfile.ZipFile(partial_path) as archive:
+                if not archive.infolist():
+                    raise zipfile.BadZipFile("The update ZIP is empty")
+            if cancelled and cancelled():
+                return None
             os.replace(partial_path, download_path)
             partial_path = None
             return download_path
 
         except Exception as e:
-            logger.error(f"Failed to download update: {e}")
+            if raise_on_error:
+                raise
+            logger.error("Failed to download update: %s", e)
             return None
         finally:
             if partial_path:
@@ -339,16 +321,9 @@ class UpdateService:
                     logger.warning("Could not remove partial update download %s", partial_path, exc_info=True)
 
 
-    def install_update(self, download_path: str, expected_sha256: str = "") -> Tuple[bool, str]:
+    def install_update(self, download_path: str) -> Tuple[bool, str]:
         if not os.path.exists(download_path):
             return False, "Download file not found"
-        try:
-            matches = self._file_matches_sha256(download_path, expected_sha256)
-        except OSError as e:
-            return False, f"Cannot read update package: {e}"
-        if not matches:
-            return False, "Update SHA-256 missing or mismatch"
-
         platform_obj = Platform.current()
         if not platform_obj.is_windows():
             return False, "update_platform_unsupported"

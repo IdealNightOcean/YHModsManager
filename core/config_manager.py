@@ -58,6 +58,8 @@ class ConfigManager:
         "window_height": 700,
         "window_maximized": True,
         "disabled_feature_plugins": [],
+        "confirm_plugin_removal": True,
+        "delete_plugin_config": False,
         "disable_update_check": False,
         "info_panel_sections": {
             "file_info": True,
@@ -130,11 +132,9 @@ class ConfigManager:
     def _load_game(self, game_id: str, adapter: GameAdapter | None):
         settings_path = profiles_dir = metadata_path = None
         if game_id:
-            directory = self._game_data_directory(game_id)
+            directory = self.get_game_data_directory(game_id)
             profile_directory = directory / self.PROFILES_DIR
-            FileUtils.require_local_paths(self.game_data_dir, (
-                directory, profile_directory, directory / self.PROFILE_HISTORY_DIR,
-            ))
+            FileUtils.require_local_paths(self.game_data_dir, (profile_directory, directory / self.PROFILE_HISTORY_DIR))
             settings_path = str(directory / self.GAME_SETTINGS_FILE)
             profiles_dir = str(profile_directory)
             metadata_path = str(directory / self.METADATA_FILE)
@@ -154,11 +154,14 @@ class ConfigManager:
         self._selected_profile_name = settings.get("last_profile", "")
         self._profiles = profile_files
 
-    def _game_data_directory(self, game_id: str) -> Path:
+    def get_game_data_directory(self, game_id: str) -> Path:
+        if not isinstance(game_id, str) or game_id in ("", ".", ".."):
+            raise ValueError("Invalid game data directory name")
         games = Path(self.game_data_dir)
         directory = games / game_id
-        if directory.parent != games or directory.name != game_id or game_id in (".", ".."):
+        if directory.parent != games or directory.name != game_id:
             raise ValueError("Invalid game data directory name")
+        FileUtils.require_local_paths(games, (directory,))
         return directory
 
     def _ensure_directories(self):
@@ -270,6 +273,15 @@ class ConfigManager:
     def set_skipped_plugin_packages(self, values: set[str]) -> bool:
         return self._update_app_settings({self.SKIPPED_PLUGIN_PACKAGES: sorted(values)})
 
+    def get_plugin_removal_preferences(self) -> tuple[bool, bool]:
+        return self.app_settings["confirm_plugin_removal"], self.app_settings["delete_plugin_config"]
+
+    def set_plugin_removal_preferences(self, *, confirm: bool, delete_config: bool) -> bool:
+        return self._update_app_settings({
+            "confirm_plugin_removal": confirm,
+            "delete_plugin_config": delete_config,
+        })
+
     def _update_app_settings(self, changes: dict) -> bool:
         updated = {**self.app_settings, **changes}
         if updated == self.app_settings:
@@ -367,7 +379,7 @@ class ConfigManager:
         if game_id == self._current_game_id:
             return self.get_custom_game_name() or default_name
         try:
-            path = self._game_data_directory(game_id) / self.GAME_SETTINGS_FILE
+            path = self.get_game_data_directory(game_id) / self.GAME_SETTINGS_FILE
             FileUtils.require_local_paths(self.game_data_dir, (path,))
         except (OSError, TypeError, ValueError):
             return default_name

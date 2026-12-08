@@ -13,7 +13,8 @@ from PyQt6.QtGui import QColor, QBrush, QFontMetrics, QDesktopServices
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QColorDialog, QLineEdit,
-    QWidget, QFormLayout, QComboBox, QMessageBox, QSpinBox, QStackedWidget, QScrollArea, QFileDialog
+    QWidget, QFormLayout, QComboBox, QMessageBox, QSpinBox, QStackedWidget, QScrollArea, QFileDialog,
+    QCheckBox, QDialogButtonBox,
 )
 
 from core.user_config_manager import TagConfig, ColorOption, get_user_config
@@ -23,7 +24,8 @@ from yh_mods_manager_sdk import PLUGIN_EXTENSION, PluginType
 from utils.icons import get_icon
 from ..i18n import Language, tr, get_i18n
 from ..plugin_compatibility import (
-    compatibility_details, plugin_warning_dialog, show_installation_failure, warn_plugin_compatibility,
+    compatibility_details, plugin_warning_dialog, show_installation_failure, show_plugin_removal_failure,
+    warn_plugin_compatibility,
 )
 from ..styles import get_calculated_font_size, refresh_widget_style, FontSize, get_ui_constant
 from ..theme_manager import get_color, get_theme_manager, get_dependency_colors
@@ -1048,9 +1050,8 @@ class PluginTab(QWidget):
 
     config_changed = pyqtSignal()
 
-    def __init__(self, parent=None, base_font_size=12, config_manager=None):
+    def __init__(self, parent=None, config_manager=None):
         super().__init__(parent)
-        self._base_font_size = base_font_size
         self._plugin_loader = get_plugin_loader()
         self._config_manager = config_manager
         self._toggle_widgets: Dict[str, EnableToggleWidget] = {}
@@ -1085,6 +1086,16 @@ class PluginTab(QWidget):
 
         dir_btn_layout.addStretch()
         layout.addLayout(dir_btn_layout)
+
+        if self._config_manager is not None:
+            self._confirm_removal = QCheckBox(tr("plugin_remove_confirm_setting"))
+            self._delete_config = QCheckBox(tr("plugin_remove_config_setting"))
+            self._delete_config.setToolTip(tr("plugin_remove_config_help"))
+            self._load_removal_preferences()
+            self._confirm_removal.toggled.connect(self._save_removal_preferences)
+            self._delete_config.toggled.connect(self._save_removal_preferences)
+            layout.addWidget(self._confirm_removal)
+            layout.addWidget(self._delete_config)
 
         plugin_groups = QWidget()
         self._groups_layout = QVBoxLayout(plugin_groups)
@@ -1176,15 +1187,22 @@ class PluginTab(QWidget):
         current = self._plugin_loader.get_current_plugin_info()
         for info in installed.values():
             self._create_plugin_item(scroll_layout, info, current is not None and current.plugin_id == info.plugin_id)
+        installed_paths = {info.package_destination for info in installed.values()}
         for plugin_id, info in pending.items():
-            self._create_plugin_item(scroll_layout, info, False, pending=True, has_installed_version=plugin_id in installed)
+            self._create_plugin_item(
+                scroll_layout, info, False, pending=True,
+                has_installed_version=plugin_id in installed,
+                show_remove_action=info.package_destination not in installed_paths,
+            )
 
     def _create_plugin_item(self, scroll_layout: QVBoxLayout, info: PluginInfo, is_current: bool, *,
-                            pending: bool = False, has_installed_version: bool = False):
+                            pending: bool = False, has_installed_version: bool = False,
+                            show_remove_action: bool = True):
         plugin_id = info.plugin_id
         plugin_type = info.plugin_type
-        package_key = self._plugin_loader.package_key(plugin_type, info.plugin_path.removesuffix(".pending"))
+        package_key = self._plugin_loader.package_key(plugin_type, info.package_destination)
         skipped = self._config_manager is not None and package_key in self._config_manager.get_skipped_plugin_packages()
+        removing = self._plugin_loader.is_plugin_removal_pending(info)
         author = info.config.author
         if plugin_type == PluginType.GAME and info.config.game_info:
             author = info.config.game_info.author
@@ -1209,17 +1227,23 @@ class PluginTab(QWidget):
             name_label.setStyleSheet(f"color: {get_color('error')};")
         name_layout.addWidget(name_label, 1)
 
-        if plugin_type == PluginType.GAME and not pending:
+        if plugin_type == PluginType.GAME and not pending and self._config_manager is not None:
             open_config_btn = QPushButton(tr("open_config"))
-            open_config_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.LINK.value)
-            open_config_btn.clicked.connect(lambda: self._open_plugin_config_dir(plugin_id))
+            open_config_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
+            open_config_btn.clicked.connect(lambda: self._open_plugin_config_dir(info))
             name_layout.addWidget(open_config_btn)
-        elif plugin_type == PluginType.FEATURE and not has_installed_version and not skipped:
+        elif plugin_type == PluginType.FEATURE and not has_installed_version and not skipped and not removing:
             is_enabled = self._is_plugin_enabled(plugin_id)
             toggle_widget = EnableToggleWidget(enabled=is_enabled)
             toggle_widget.toggled.connect(lambda checked, pid=plugin_id: self._on_plugin_toggled(pid, checked))
             self._toggle_widgets[plugin_id] = toggle_widget
             name_layout.addWidget(toggle_widget)
+
+        if self._config_manager is not None and not removing and show_remove_action:
+            remove_btn = QPushButton(tr("delete"))
+            remove_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.DANGER.value)
+            remove_btn.clicked.connect(lambda: self._remove_plugin(info))
+            name_layout.addWidget(remove_btn)
 
         plugin_layout.addLayout(name_layout)
 
@@ -1228,7 +1252,9 @@ class PluginTab(QWidget):
             detail_parts.append(str(author))
         if skipped:
             detail_parts.append(tr("plugin_recovery_skip"))
-        if pending:
+        if removing:
+            detail_parts.append(tr("plugin_remove_pending"))
+        elif pending:
             detail_parts.append(tr("plugin_install_pending"))
         elif plugin_type == PluginType.GAME:
             status_text = tr("plugin_enabled") if is_current else tr("plugin_disabled")
@@ -1278,6 +1304,77 @@ class PluginTab(QWidget):
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
         return dialog.exec() == QMessageBox.StandardButton.Yes
 
+    def _load_removal_preferences(self):
+        confirm, delete_config = self._config_manager.get_plugin_removal_preferences()
+        with QSignalBlocker(self._confirm_removal), QSignalBlocker(self._delete_config):
+            self._confirm_removal.setChecked(confirm)
+            self._delete_config.setChecked(delete_config)
+
+    def _save_removal_preferences(self):
+        self._set_removal_preferences(
+            confirm=self._confirm_removal.isChecked(), delete_config=self._delete_config.isChecked(),
+        )
+
+    def _set_removal_preferences(self, *, confirm: bool, delete_config: bool):
+        if not self._config_manager.set_plugin_removal_preferences(confirm=confirm, delete_config=delete_config):
+            QMessageBox.warning(self, tr("error_title"), tr("error_save_settings"))
+        self._load_removal_preferences()
+
+    def _remove_plugin(self, info: PluginInfo):
+        confirm, delete_config = self._config_manager.get_plugin_removal_preferences()
+        remember = False
+        if confirm:
+            choice = self._confirm_plugin_removal(info, delete_config)
+            if choice is None:
+                return
+            delete_config, remember = choice
+        try:
+            self._plugin_loader.stage_plugin_removal(info, delete_config=delete_config)
+        except (Exception, SystemExit) as error:
+            logger.exception("Failed to schedule removal of plugin %s", info.plugin_id)
+            show_plugin_removal_failure(self, info.display_name, str(error))
+            return
+        if remember:
+            self._set_removal_preferences(confirm=False, delete_config=delete_config)
+        self._refresh_plugins()
+
+    def _confirm_plugin_removal(self, info: PluginInfo, delete_config: bool) -> tuple[bool, bool] | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("plugin_remove"))
+        dialog.setMinimumWidth(400)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        message = QLabel(tr("plugin_remove_confirm").format(name=info.display_name))
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        remove_config = QCheckBox(tr("plugin_remove_with_config"))
+        remove_config.setChecked(delete_config)
+        layout.addWidget(remove_config)
+        if info.plugin_type == PluginType.GAME:
+            help_label = QLabel(tr("plugin_remove_config_help"))
+            help_label.setProperty(PropertyName.LABEL_TYPE.value, LabelType.SETTINGS_INFO.value)
+            help_label.setWordWrap(True)
+            layout.addWidget(help_label)
+        dont_ask = QCheckBox(tr("plugin_remove_dont_ask"))
+        layout.addWidget(dont_ask)
+        buttons = QDialogButtonBox()
+        remove_btn = buttons.addButton(tr("delete"), QDialogButtonBox.ButtonRole.DestructiveRole)
+        remove_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.DANGER.value)
+        remove_btn.clicked.connect(dialog.accept)
+        cancel_btn = buttons.addButton(tr("cancel"), QDialogButtonBox.ButtonRole.RejectRole)
+        cancel_btn.setProperty(PropertyName.BUTTON_TYPE.value, ButtonType.STANDARD.value)
+        cancel_btn.setDefault(True)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return remove_config.isChecked(), dont_ask.isChecked()
+            return None
+        finally:
+            dialog.deleteLater()
+
     def _is_plugin_enabled(self, plugin_id: str) -> bool:
         if self._config_manager:
             return not self._config_manager.is_feature_plugin_disabled(plugin_id)
@@ -1300,24 +1397,24 @@ class PluginTab(QWidget):
             self.config_changed.emit()
 
     def _open_game_plugins_dir(self):
-        import os
         path = self._plugin_loader.get_game_plugins_dir()
         if path and os.path.exists(path):
             os.startfile(path)
 
     def _open_feature_plugins_dir(self):
-        import os
         path = self._plugin_loader.get_feature_plugins_dir()
         if path and os.path.exists(path):
             os.startfile(path)
 
-    def _open_plugin_config_dir(self, plugin_id: str):
-        import os
-
-        if self._config_manager is not None:
-            plugin_data_dir = os.path.join(self._config_manager.game_data_dir, plugin_id)
-            os.makedirs(plugin_data_dir, exist_ok=True)
-            os.startfile(plugin_data_dir)
+    def _open_plugin_config_dir(self, info: PluginInfo):
+        try:
+            game_id = self._plugin_loader.get_plugin_config_id(info)
+            if game_id:
+                plugin_data_dir = self._config_manager.get_game_data_directory(game_id)
+                os.makedirs(plugin_data_dir, exist_ok=True)
+                os.startfile(plugin_data_dir)
+        except (OSError, ValueError):
+            logger.exception("Failed to open the config directory for %s", info.plugin_id)
 
 
 class SettingsDialog(QDialog):
@@ -1426,7 +1523,7 @@ class SettingsDialog(QDialog):
         return self.info_panel_sections_tab
 
     def _create_plugin_tab(self):
-        self.plugin_tab = PluginTab(base_font_size=self._base_font_size, config_manager=self._config_manager)
+        self.plugin_tab = PluginTab(config_manager=self._config_manager)
         self.plugin_tab.config_changed.connect(self._on_plugin_config_changed)
         return self.plugin_tab
 

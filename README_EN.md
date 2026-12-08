@@ -290,7 +290,7 @@ class MyPlugin(FeaturePlugin):
 
 ## Running the portable build on Windows
 
-1. Download the Windows application ZIP from the release's **Assets**. To try a preview, choose a release marked **Pre-release** and download its `*-Windows-x64.zip` file. The source ZIP is for reading the code, and the `.whl` SDK is for developing plugins. [Downloads](https://github.com/IdealNightOcean/YHModsManager/releases)
+1. Download the Windows application ZIP from the release's **Assets**. To try a preview, choose a release marked **Pre-release** and download its `*-Windows-x64.zip` file. GitHub generates the **Source code** archives from the release tag. Download the SDK `.whl` to develop plugins. [Downloads](https://github.com/IdealNightOcean/YHModsManager/releases)
 2. In File Explorer, right-click the ZIP and choose **Extract All**. Extract it to a separate folder you can write to. The app keeps its settings, mod profiles, and plugins in that folder.
 3. Double-click the extracted `YHModsManager.exe`. For a preview, the executable is named `YHModsManager-preview.exe`. The portable build runs without a separate Python, pip, or SDK installation.
 

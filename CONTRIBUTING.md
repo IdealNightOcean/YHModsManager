@@ -40,16 +40,16 @@ python -m pip install --force-reinstall --no-deps $wheel.FullName
 python "$pluginRepo/pack_plugins.py"
 ```
 
-`build.py` 生成 `dist/preview/<版本>/YHModsManager-preview.exe`，`pack_plugins.py` 在插件仓库的 `plugins/` 下生成 `.vpkg` 文件。制作交付 ZIP 时，把 EXE、预发行说明、构建来源和许可证放在根目录，随包游戏插件放在 `plugins/game/`，随包功能插件放在 `plugins/feature/`。保留两仓库的对应源码、SDK wheel 和 `SHA256SUMS.txt` 作为独立的发布附件。
+`build.py` 生成 `dist/preview/<版本>/YHModsManager-preview.exe`，`pack_plugins.py` 在插件仓库的 `plugins/` 下生成 `.vpkg` 文件。制作交付 ZIP 时，把 EXE、预发行说明、构建来源和许可证放在根目录，随包游戏插件放在 `plugins/game/`，随包功能插件放在 `plugins/feature/`。SDK wheel 作为独立附件上传。主程序源码使用 GitHub 随 Release 标签生成的 `Source code` 归档。构建来源中记录插件仓库的准确提交链接。
 
 从最终 ZIP 解压到新的可写目录，验收启动、插件加载和模组方案保存。GitHub Release 标记为 **Pre-release**，发布说明明确指出 Windows ZIP 是用户下载入口。预发行包通过发布页分发，更新检查仍读取正式版清单。
 
 ## 生成正式版更新清单
 
-源码运行与所有构建均读取远端 `main` 的 `version.json`。允许程序内更新的版本先填入平台的 HTTPS 下载地址，再用实际上传的 ZIP 生成文件名、大小和 SHA-256。
+源码运行与所有构建均读取远端 `main` 的 `version.json`。先把 Windows 程序 ZIP 上传到 GitHub Release，在清单中填入对应的 HTTPS 下载地址，再运行以下命令。
 
 ```powershell
-python scripts/update_release_manifest.py windows dist/YHModsManager_vX.Y.Z_Windows.zip
+python scripts/update_release_manifest.py --from-release
 ```
 
-工具会核对文件名和下载地址并验证 ZIP。将生成的清单与对应产物一起发布。
+脚本从 Release 下载程序 ZIP，确认压缩包可打开，并填写文件名和大小。提交生成的 `version.json`。如果替换了 Release 上的程序 ZIP，重新运行同一命令即可同步文件信息。

@@ -52,6 +52,15 @@ QLabel[labelType="settings_form_label"] {
     font-size: ${font_size_base}px;
 }
 
+QWidget[widgetType="plugin_item"] QPushButton[buttonType="standard"],
+QWidget[widgetType="plugin_item"] QPushButton[buttonType="danger"] {
+    font-size: ${font_size_small}px;
+}
+
+QWidget[widgetType="plugin_item"] QPushButton[buttonType="danger"] {
+    border: 1px solid transparent;
+}
+
 /* 颜色预览按钮 */
 QPushButton[buttonType="color_preview"] {
     border: 1px solid ${colors.border};

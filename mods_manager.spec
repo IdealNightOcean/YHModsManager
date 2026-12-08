@@ -3,12 +3,18 @@ import argparse
 import json
 import os
 import platform
+import sys
 from pathlib import Path
 
 block_cipher = None
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(SPEC))
 CONFIG_ROOT = os.path.join(PROJECT_ROOT, 'config')
+
+# Prefer DLLs from the Python environment during Windows dependency analysis.
+python_dll_dir = Path(sys.base_prefix) / 'Library' / 'bin'
+if sys.platform == 'win32' and python_dll_dir.is_dir():
+    os.environ['PATH'] = os.pathsep.join(filter(None, (str(python_dll_dir), os.environ.get('PATH'))))
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--channel', choices=('stable', 'dev', 'preview'), default='dev')

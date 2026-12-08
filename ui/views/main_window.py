@@ -24,7 +24,7 @@ from core.user_config_manager import init_user_config
 from plugin_system.plugin_loader import get_plugin_loader
 from plugin_system.plugin_ui import PluginPanelManager
 from services import update_service
-from ui.plugin_compatibility import show_installation_failure, warn_plugin_compatibility
+from ui.plugin_compatibility import show_installation_failure, show_plugin_removal_failure, warn_plugin_compatibility
 from yh_mods_manager_sdk import ListType, ModProfile, PluginEventType, get_event_bus as get_plugin_event_bus
 from ui.draggable_list import DraggableListWidget
 from ui.dependency_lines import DependencyLinesWidget, DependencyLegendWidget
@@ -175,6 +175,8 @@ class MainWindow(
 
         for failure in loader.take_installation_failures():
             show_installation_failure(self, failure)
+        for package, reason in loader.take_removal_failures():
+            show_plugin_removal_failure(self, package, reason, retry=True)
         self._load_settings()
         if update_service.get_update_service().get_version_check_url():
             QTimer.singleShot(500, self._check_startup_updates)
@@ -479,7 +481,7 @@ class MainWindow(
             return
         if disable_checks and not self.config_manager.set_update_check_disabled(True):
             QMessageBox.warning(self, tr("error_title"), tr("error_save_settings"))
-        if accepted and not self._close_prepared and not update_info.requires_manual_installation:
+        if accepted and not self._close_prepared and update_info.can_download:
             dialog = UpdateCheckDialog(self, update_info=update_info)
             try:
                 dialog.exec()

@@ -42,16 +42,16 @@ python -m pip install --force-reinstall --no-deps $wheel.FullName
 python "$pluginRepo/pack_plugins.py"
 ```
 
-`build.py` produces `dist/preview/<version>/YHModsManager-preview.exe`. `pack_plugins.py` writes `.vpkg` files under `plugins/` in the companion repository. Put the EXE, release notes, build provenance, and license files at the root of the distribution ZIP. Put bundled game plugins under `plugins/game/` and bundled feature plugins under `plugins/feature/`. Attach the corresponding sources for both repositories, the SDK wheel, and `SHA256SUMS.txt` as separate release assets.
+`build.py` produces `dist/preview/<version>/YHModsManager-preview.exe`. `pack_plugins.py` writes `.vpkg` files under `plugins/` in the companion repository. Put the EXE, release notes, build provenance, and license files at the root of the distribution ZIP. Put bundled game plugins under `plugins/game/` and bundled feature plugins under `plugins/feature/`. Upload the SDK wheel as a separate asset. Use the `Source code` archives GitHub generates for the release tag and link to the exact companion repository commit in the build provenance.
 
 Extract the final ZIP to a fresh writable folder and verify startup, plugin loading, and profile saves. Mark the GitHub release as a **Pre-release** and identify the Windows ZIP as the user download. Distribute previews through the release page. Preview builds check the stable manifest for updates.
 
 ## Generating the stable update manifest
 
-Source runs and all builds read `version.json` from the remote `main` branch. For a release that supports in-app updates, set its platform's HTTPS asset URL in `version.json`, then use the uploaded ZIP to fill in the filename, size, and SHA-256.
+Source runs and all builds read `version.json` from the remote `main` branch. Upload the Windows application ZIP to GitHub Releases, enter its HTTPS download URL in the manifest, and run the following command.
 
 ```powershell
-python scripts/update_release_manifest.py windows dist/YHModsManager_vX.Y.Z_Windows.zip
+python scripts/update_release_manifest.py --from-release
 ```
 
-The script checks the filename against the download URL and validates the ZIP. Publish the generated manifest with the matching asset.
+The script downloads the published application ZIP, checks that it opens, and records its filename and size. Commit the generated `version.json`. If you replace the uploaded ZIP, rerun the same command to refresh the file information.

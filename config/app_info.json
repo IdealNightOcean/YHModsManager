@@ -1,5 +1,5 @@
 {
-  "current_version": "2.1.1",
+  "current_version": "2.1.0",
   "version_check_url": "https://raw.githubusercontent.com/IdealNightOcean/YHModsManager/main/version.json",
   "version_check_fallback_url": "https://idealnightocean.github.io/YHModsManager/version.json",
   "update_check_cache_seconds": 600,

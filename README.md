@@ -288,7 +288,7 @@ class MyPlugin(FeaturePlugin):
 
 ## 在 Windows 上运行便携版
 
-1. 到发布页的 **Assets** 中下载 Windows 程序 ZIP。试用预发行版时，选择标有 **Pre-release** 的版本及其 `*-Windows-x64.zip`。源码 ZIP 和 SDK 的 `.whl` 文件分别供查阅源码和开发插件使用。 [下载页面](https://github.com/IdealNightOcean/YHModsManager/releases)
+1. 到发布页的 **Assets** 中下载 Windows 程序 ZIP。试用预发行版时，选择标有 **Pre-release** 的版本及其 `*-Windows-x64.zip`。查阅源码可使用 GitHub 随标签生成的 **Source code**，开发插件可下载 SDK 的 `.whl` 文件。 [下载页面](https://github.com/IdealNightOcean/YHModsManager/releases)
 2. 在资源管理器中右击 ZIP，选择「全部解压缩」，解压到自己可写的独立文件夹。程序的设置、模组方案和插件都存放在这个目录。
 3. 双击解压出来的 `YHModsManager.exe`。预发行版的文件名为 `YHModsManager-preview.exe`。便携版已包含运行所需的组件，无需另外安装 Python、pip 或 SDK。
 

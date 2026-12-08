@@ -1,25 +1,17 @@
 {
   "channel": "stable",
-  "latest_version": "v2.1.1",
+  "latest_version": "v2.1.0",
   "release_date": "2026-12-08",
-  "release_notes": "修复检查更新报错和更新日志空白。更新请求支持 GitHub Pages 备用地址，日志可离线查看。",
-  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.1.1",
+  "release_notes": "插件管理新增删除功能，可保留或一并删除配置，并记住确认选项。统一程序内更新下载流程。",
+  "changelog_url": "https://github.com/IdealNightOcean/YHModsManager/releases/tag/v2.1.0",
   "changelog": [
     {
-      "version": "2.1.1",
+      "version": "2.1.0",
       "date": "2026-12-08",
       "changes": [
-        "检查更新支持 GitHub Pages 备用地址。",
-        "更新日志可离线查看，打开时无需等待网络请求。"
-      ]
-    },
-    {
-      "version": "2.1.0",
-      "date": "2026-12-07",
-      "changes": [
-        "源码运行和各构建统一从远端 main 读取正式更新清单和更新日志。",
-        "修复 GitHub Pages 产物上传，直接发布 main 中的版本清单。",
-        "改进候选版和正式版的版本比较，直接运行源码时可从更新提示前往发布页。"
+        "插件管理新增删除操作，可选择保留或一并删除插件配置。所选文件将在下次启动时移入回收站。",
+        "删除确认窗口可记住选择。确认提示和默认配置删除选项可在插件管理中随时修改。",
+        "统一程序内更新下载流程，更新包下载和保存使用同一套逻辑。"
       ]
     },
     {
@@ -62,22 +54,19 @@
   ],
   "platforms": {
     "windows": {
-      "download_url": "https://github.com/IdealNightOcean/YHModsManager/releases/download/v2.1.1/YHModsManager-v2.1.1-Windows-x64.zip",
-      "file_size": 42690188,
-      "file_name": "YHModsManager-v2.1.1-Windows-x64.zip",
-      "sha256": "c637056259a1cfdce8da675f2106f26ac663553c2f360a50bfc478364c496d65"
+      "download_url": "",
+      "file_size": 0,
+      "file_name": ""
     },
     "linux": {
       "download_url": "",
       "file_size": 0,
-      "file_name": "",
-      "sha256": ""
+      "file_name": ""
     },
     "macos": {
       "download_url": "",
       "file_size": 0,
-      "file_name": "",
-      "sha256": ""
+      "file_name": ""
     }
   }
 }
