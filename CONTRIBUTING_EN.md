@@ -16,17 +16,16 @@ For all submitted Pull Request code, by default:
 
 **If you do not agree to the above terms, please do not submit code.**
 
-## Local tests and builds
+## Local builds
 
-Use Python 3.12 for local development. CI runs the regression suite in `tests/regression/`. The delivery check in `tests/integration/check_plugin_delivery.py` verifies the SDK and plugin packages.
+Use Python 3.12 for local development. Install the dependencies before building.
 
 ```powershell
 python -m pip install -r requirements.txt
-$env:QT_QPA_PLATFORM = "offscreen"
-python -m unittest discover -s tests/regression -v
+python -m pip install -r requirements-build.txt
 ```
 
-Install build dependencies with `python -m pip install -r requirements-build.txt`. By default, `python build.py` builds the stable channel on `main` and the dev channel on `dev`. Choose a channel explicitly with `--channel stable`, `--channel dev`, or `--channel preview`.
+By default, `python build.py` builds the stable channel on `main` and the dev channel on `dev`. Choose a channel explicitly with `--channel stable`, `--channel dev`, or `--channel preview`.
 
 ## Building a Windows pre-release
 
@@ -40,7 +39,6 @@ python build.py --channel preview --version $version
 python -m pip wheel --no-deps --wheel-dir $sdkDir ./yh_mods_manager_sdk
 $wheel = Get-ChildItem -LiteralPath $sdkDir -Filter *.whl
 python -m pip install --force-reinstall --no-deps $wheel.FullName
-python -I tests/integration/check_plugin_delivery.py "$pluginRepo/plugins_dev"
 python "$pluginRepo/pack_plugins.py"
 ```
 

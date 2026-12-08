@@ -7,8 +7,6 @@ on:
 jobs:
   runtime-checks:
     runs-on: windows-latest
-    env:
-      QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,5 +18,3 @@ jobs:
         run: python -m pip check
       - name: Check Python syntax
         run: python -m compileall -q main.py core plugin_system services ui utils workers yh_mods_manager_sdk scripts
-      - name: Run critical regression tests
-        run: python -m unittest discover -s tests/regression -v

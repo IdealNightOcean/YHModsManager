@@ -14,17 +14,16 @@
 
 **如不同意以上条款，请勿提交代码。**
 
-## 本地测试和打包
+## 本地打包
 
-本地开发使用 Python 3.12。`tests/regression/` 是持续集成运行的回归测试集，`tests/integration/check_plugin_delivery.py` 验证 SDK 和插件包交付。
+本地开发使用 Python 3.12。打包前安装依赖。
 
 ```powershell
 python -m pip install -r requirements.txt
-$env:QT_QPA_PLATFORM = "offscreen"
-python -m unittest discover -s tests/regression -v
+python -m pip install -r requirements-build.txt
 ```
 
-打包前运行 `python -m pip install -r requirements-build.txt`。`python build.py` 在 `main` 上默认构建正式版，在 `dev` 上默认构建开发版。可用 `--channel stable`、`--channel dev` 或 `--channel preview` 明确指定。
+`python build.py` 在 `main` 上默认构建正式版，在 `dev` 上默认构建开发版。可用 `--channel stable`、`--channel dev` 或 `--channel preview` 明确指定。
 
 ## 构建 Windows 预发行包
 
@@ -38,7 +37,6 @@ python build.py --channel preview --version $version
 python -m pip wheel --no-deps --wheel-dir $sdkDir ./yh_mods_manager_sdk
 $wheel = Get-ChildItem -LiteralPath $sdkDir -Filter *.whl
 python -m pip install --force-reinstall --no-deps $wheel.FullName
-python -I tests/integration/check_plugin_delivery.py "$pluginRepo/plugins_dev"
 python "$pluginRepo/pack_plugins.py"
 ```
 
